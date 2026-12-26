@@ -186,3 +186,22 @@ td.num, th.num { text-align: right; }
 #insights-box { margin-bottom: 1rem; }
 .grid > .card, .stats > .card { margin-top: 0; }
 .concept .btn-row { margin: .8rem 0 1.2rem; }
+
+/* resume import + dubbing */
+.import-card { border-left: 4px solid var(--accent); margin-bottom: 1rem; }
+.import-card input[type=file], .dub-form input[type=file] { padding: .5rem; }
+.opt-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: .4rem .8rem; margin-top: .3rem; }
+.opt-grid label, .consent { display: flex; align-items: center; gap: .5rem; font-weight: 500; margin: 0; cursor: pointer; }
+.opt-grid input, .consent input { width: auto; margin: 0; }
+.consent { margin-top: 1rem; align-items: flex-start; background: var(--warn-soft); padding: .7rem .8rem; border-radius: 10px; }
+.consent input { margin-top: .25rem; }
+.estimate { font-weight: 650; margin: .8rem 0 0; }
+.estimate.over { color: var(--bad); }
+.lang-result { display: flex; flex-wrap: wrap; gap: .6rem 1rem; align-items: center; padding: .6rem 0; border-bottom: 1px solid var(--line); }
+.lang-result:last-child { border-bottom: 0; }
+.lang-result .name { font-weight: 700; min-width: 7rem; }
+.lang-result a { font-weight: 650; }
+.hint-link { font-size: .9rem; margin: .8rem 0 0; }
+.textarea-short { min-height: 110px; }
+.check-line { display: flex; align-items: center; gap: .5rem; font-weight: 500; margin: .8rem 0 0; cursor: pointer; }
+.check-line input { width: auto; margin: 0; }

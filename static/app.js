@@ -144,6 +144,8 @@ $("#logout").addEventListener("click", async () => {
   Object.assign(state, { me: null, radar: null, insights: null, concepts: null, ctx: null, draft: null, coach: null, progress: null });
   for (const view of document.querySelectorAll("main section")) view.replaceChildren();
   createBuilt = false;
+  dubBuilt = false;
+  stopDubPolling();
   showAuth();
 });
 
@@ -160,7 +162,7 @@ async function refreshMe() {
 }
 
 const VIEWS = {
-  radar: renderRadar, create: renderCreate, trend: renderTrend, progress: renderProgress, profile: renderProfile,
+  radar: renderRadar, create: renderCreate, trend: renderTrend, dub: renderDub, progress: renderProgress, profile: renderProfile,
 };
 
 function route() {
@@ -173,6 +175,7 @@ function route() {
   }
   for (const section of document.querySelectorAll("main section")) section.hidden = section.dataset.view !== view;
   window.scrollTo(0, 0);
+  if (view !== "dub") stopDubPolling();
   VIEWS[view]();
 }
 window.addEventListener("hashchange", route);
@@ -498,7 +501,8 @@ function paintDraft() {
     draft.fact_check === "flagged" && h("p", { class: "warn-box", role: "alert" }, "This draft may include personal details you didn't give us. Remove or correct anything that isn't true before you post it."),
     editor,
     h("div", { class: "btn-row" }, coach, copy, listen, targetSelect, translate, post),
-    status, audio, coachBox, logBox));
+    status, audio, coachBox, logBox,
+    draft.platform === "Short video script" && h("p", { class: "hint-link" }, "Recorded your video? ", h("a", { href: "#dub" }, "Dub it into other languages →"))));
   if (state.coach) paintCoach(coachBox, editor, status);
 }
 
@@ -675,13 +679,14 @@ function paintProgress(root, p, board) {
   const dayNames = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
   const manualPlatform = h("select", { id: "m-platform", "aria-label": "Platform" }, state.config.platforms.map((x) => option(x, x)));
+  const manualLang = h("select", { id: "m-lang", "aria-label": "Language of the post" }, Object.entries(state.config.languages).map(([c, n]) => option(c, n, c === state.me.profile.language)));
   const manualUrl = h("input", { id: "m-url", type: "url", placeholder: "Link to your post (optional)", "aria-label": "Post link", maxLength: 500 });
   const manualGo = h("button", { class: "btn primary", type: "button" }, "Log it");
   const manualError = h("p", { class: "error", role: "alert" });
   manualGo.addEventListener("click", async () => {
     manualError.textContent = "";
     try {
-      const result = await busy(manualGo, "Logging…", () => api("/api/log-post", { method: "POST", body: { platform: manualPlatform.value, url: manualUrl.value.trim(), tz_offset: tzOffset() } }));
+      const result = await busy(manualGo, "Logging…", () => api("/api/log-post", { method: "POST", body: { platform: manualPlatform.value, language: manualLang.value, url: manualUrl.value.trim(), tz_offset: tzOffset() } }));
       showReward(result);
       renderProgress();
     } catch (err) { manualError.textContent = err.message; }
@@ -700,7 +705,7 @@ function paintProgress(root, p, board) {
         h("div", { class: "week" }, p.week.map((d, i) => h("div", { class: "day-chip" + (d.posted ? " posted" : "") + (d.date === p.today ? " today" : "") }, dayNames[i], h("b", {}, d.posted ? "✓" : "·")))),
         h("h3", { class: "section-gap" }, "Last 5 weeks"), h("div", { class: "heatmap", role: "img", "aria-label": "Posting calendar" }, cells)),
       h("div", { class: "card" }, h("h3", {}, "Posted something elsewhere?"), h("p", { class: "muted small-text" }, "Log posts you published without using the editor to keep your streak going."),
-        h("label", { for: "m-platform" }, "Platform"), manualPlatform, h("label", { for: "m-url" }, "Link"), manualUrl, manualError, h("div", { class: "btn-row" }, manualGo))),
+        h("label", { for: "m-platform" }, "Platform"), manualPlatform, h("label", { for: "m-lang" }, "Language"), manualLang, h("label", { for: "m-url" }, "Link"), manualUrl, manualError, h("div", { class: "btn-row" }, manualGo))),
     h("div", { class: "card" }, h("h3", {}, "Badges"), h("div", { class: "badges" }, p.badges.map((b) =>
       h("div", { class: "badge" + (b.earned ? " earned" : ""), title: b.detail }, h("div", { class: "ico", "aria-hidden": "true" }, BADGE_ICONS[b.code] || "⭐"), h("b", {}, b.label), h("span", {}, b.earned ? "Earned" : b.detail))))),
     h("div", { class: "grid two" },
@@ -749,6 +754,9 @@ function renderProfile() {
       field("expertise", "Your expertise", p.expertise, "e.g. certified coach, 5 years in UX, self-taught developer"),
       field("audience", "Who do you want to reach?", p.audience, "e.g. busy professionals, first-time founders", { max: 120 }),
       field("goal", "Your brand goal", p.goal, "e.g. become a trusted voice on sustainable fitness")),
+    h("label", { for: "background" }, "Background: real facts about you"),
+    h("textarea", { id: "background", name: "background", class: "textarea-short", maxLength: 1500, value: p.background || "",
+      placeholder: "Roles, projects, achievements, talks, education. One per line. Posts can use these facts, and nothing else about you, so only include what's true. Importing your resume fills this in." }),
     h("div", { class: "grid two" },
       h("div", {}, h("label", { for: "voice" }, "Your voice"), voice),
       h("div", {}, h("label", { for: "language-pref" }, "Default posting language"), language)),
@@ -771,7 +779,310 @@ function renderProfile() {
   root.replaceChildren(
     h("div", { class: "page-head" }, h("div", {}, h("h2", {}, "Your brand profile"),
       h("p", { class: "muted" }, "Everything the Radar and your posts are built around. Only the facts you put here are used; nothing gets invented."))),
+    importCard(form),
     form);
+}
+
+const PROFILE_FIELDS = { name: "name", field: "field", interests: "interests", expertise: "expertise", background: "background" };
+
+function importCard(form) {
+  const file = h("input", { id: "resume-file", type: "file", accept: ".pdf,.png,.jpg,.jpeg,.docx,application/pdf,image/png,image/jpeg", "aria-label": "Resume file" });
+  const overwrite = h("input", { id: "resume-overwrite", type: "checkbox" });
+  const status = h("p", { class: "muted small-text", "aria-live": "polite" });
+  const go = h("button", { class: "btn primary", type: "button" }, "Read my resume");
+  go.addEventListener("click", async () => {
+    const chosen = file.files[0];
+    status.className = "muted small-text";
+    if (!chosen) { status.textContent = "Choose a PDF, image or Word file first."; return; }
+    if (chosen.size > 8_000_000) { status.textContent = "That file is over 8 MB."; return; }
+    try {
+      const { job } = await busy(go, "Uploading…", () => api(`/api/import-document?name=${encodeURIComponent(chosen.name)}`, {
+        method: "POST", raw: chosen, type: chosen.type || "application/octet-stream",
+      }));
+      status.textContent = "Sarvam Document AI is reading your file…";
+      go.disabled = true;
+      const suggestions = await pollImport(job);
+      const filled = [], kept = [];
+      for (const [key, value] of Object.entries(suggestions)) {
+        const input = form.elements[PROFILE_FIELDS[key]];
+        if (!input || !value) continue;
+        if (input.value.trim() && !overwrite.checked) kept.push(key);
+        else { input.value = value; filled.push(key); }
+      }
+      status.className = "ok small-text";
+      status.textContent = (filled.length ? `Filled in: ${filled.join(", ")}. ` : "Nothing new to fill in. ")
+        + (kept.length ? `Kept what you already had for: ${kept.join(", ")}. ` : "")
+        + "Review everything, then click Save profile.";
+    } catch (err) {
+      status.className = "error small-text";
+      status.textContent = err.message;
+    } finally {
+      go.disabled = false;
+    }
+  });
+  return h("div", { class: "card import-card" },
+    h("h3", {}, "Import from your resume (optional)"),
+    h("p", { class: "muted small-text" }, "Upload a resume, CV or portfolio and Sarvam Document AI will pull out your field, topics, expertise and background. We only ask for professional details, never contact info. Nothing is saved until you click Save profile. We don't keep the file, but Sarvam retains processed documents for about 8 days."),
+    h("div", { class: "btn-row" }, file, go),
+    h("label", { class: "check-line", for: "resume-overwrite" }, overwrite, h("span", {}, "Replace fields I've already filled in")),
+    status);
+}
+
+async function pollImport(job) {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 1500 : 2500));
+    const data = await api(`/api/import-status?job=${encodeURIComponent(job)}`);
+    if (data.status === "completed") return data.profile;
+  }
+  throw new Error("That's taking longer than expected. Please try again.");
+}
+
+/* ---------- Dub ---------- */
+let dubBuilt = false;
+let dubTimer = null;
+const dv = {};
+
+let dubToken = 0;
+function stopDubPolling() { dubToken++; clearTimeout(dubTimer); dubTimer = null; }
+
+function guessMime(file) {
+  if (file.type) return file.type;
+  const ext = file.name.split(".").pop().toLowerCase();
+  return { mkv: "video/x-matroska", mov: "video/quicktime", avi: "video/x-msvideo", flv: "video/x-flv", wmv: "video/x-ms-wmv", webm: "video/webm", wav: "audio/wav", mp3: "audio/mpeg", m4a: "audio/mp4" }[ext] || (["mp4", "m4v"].includes(ext) ? "video/mp4" : "audio/mpeg");
+}
+
+function renderDub() {
+  const root = $("#view-dub");
+  if (!dubBuilt) buildDub(root);
+  loadDubs();
+  if (dv.current) watchDub(dv.current.dub, dv.current.name); // resume a job that was still running
+}
+
+function buildDub(root) {
+  const cfg = state.config.dub;
+  dv.file = h("input", { id: "dub-file", type: "file", accept: "video/*,audio/*,.mkv,.flv,.wmv,.m4a" });
+  dv.fileInfo = h("p", { class: "muted small-text", "aria-live": "polite" });
+  dv.source = h("select", { id: "dub-source" }, option("auto", "Detect automatically"), Object.entries(cfg.languages).map(([c, n]) => option(c, n, c === "en-IN")));
+  dv.targets = Object.entries(cfg.languages).map(([code, name]) => {
+    const box = h("input", { type: "checkbox", value: code, checked: code === "hi-IN" });
+    box.addEventListener("change", () => limitTargets(box));
+    return h("label", {}, box, name);
+  });
+  dv.exports = Object.entries(cfg.exports).map(([code, name]) => h("label", {}, h("input", { type: "checkbox", value: code, checked: code !== "audio" }), name));
+  dv.voice = h("select", { id: "dub-voice" }, option("clone", "Keep my own voice (voice cloning)"), cfg.voices.map((v) => option(v, `Preset voice: ${v}`)));
+  dv.speakers = h("select", { id: "dub-speakers" }, option("1", "1 speaker"), option("2", "2 speakers"), option("3", "3 speakers"), option("4", "4 speakers"), option("-1", "Not sure (detect)"));
+  dv.consent = h("input", { id: "dub-consent", type: "checkbox" });
+  dv.estimate = h("p", { class: "estimate", "aria-live": "polite" }, "Choose a file to see the estimated cost.");
+  dv.error = h("p", { class: "error", role: "alert" });
+  dv.go = h("button", { class: "btn primary wide", type: "submit" }, "Start dubbing");
+  dv.job = h("div");
+  dv.recent = h("div");
+  dv.duration = null;
+
+  dv.file.addEventListener("change", onDubFile);
+  for (const el of [...dv.targets, dv.source]) el.addEventListener("change", updateEstimate);
+  dv.voice.addEventListener("change", () => { dv.speakers.disabled = dv.voice.value !== "clone"; });
+
+  const form = h("form", { class: "card dub-form", novalidate: true, onsubmit: onDubSubmit },
+    h("label", { for: "dub-file" }, "Your recording (video or audio)"),
+    dv.file, dv.fileInfo,
+    h("div", { class: "grid two" },
+      h("div", {}, h("label", { for: "dub-source" }, "Language spoken in the recording"), dv.source),
+      h("div", {}, h("label", { for: "dub-voice" }, "Voice"), dv.voice, h("label", { for: "dub-speakers" }, "Speakers in the recording"), dv.speakers)),
+    h("label", {}, `Dub into (up to ${cfg.max_targets})`), h("div", { class: "opt-grid" }, dv.targets),
+    h("label", {}, "Get"), h("div", { class: "opt-grid" }, dv.exports),
+    dv.estimate,
+    h("label", { class: "consent", for: "dub-consent" }, dv.consent, h("span", {}, "I have the right to dub this recording. It's my own voice, or every speaker has given me permission to have their voice cloned and translated.")),
+    dv.error, dv.go);
+
+  root.replaceChildren(
+    h("div", { class: "page-head" }, h("div", {}, h("h2", {}, "Dub your video"),
+      h("p", { class: "muted" }, "Record once, reach everyone. Sarvam Dubbing translates your video or audio into other Indian languages and keeps your own voice."))),
+    h("div", { class: "grid two" }, form, h("div", {}, dv.job,
+      h("div", { class: "card" }, h("h3", {}, "How it works"),
+        h("ol", { class: "small-text" },
+          h("li", {}, "Pick your recording, the languages, and what you want back."),
+          h("li", {}, "We upload it to Sarvam; dubbing takes a few minutes."),
+          h("li", {}, "Download each language, post it, then log it here. Posting in a second language earns the Polyglot badge."))),
+        h("p", { class: "muted small-text" }, `Dubbing is billed by Sarvam at about ₹${cfg.rupees_per_minute} per minute of your recording, per language. Limits here: ${cfg.max_mb} MB per file and ${cfg.daily_limit} jobs per 24 hours.`))),
+    h("div", { class: "card" }, h("h3", {}, "Recent dubs"), dv.recent));
+  dubBuilt = true;
+}
+
+function limitTargets(changed) {
+  const max = state.config.dub.max_targets;
+  const checked = dv.targets.map((l) => l.querySelector("input")).filter((i) => i.checked);
+  if (checked.length > max) { changed.checked = false; toast(`Choose up to ${max} languages per job`); }
+  updateEstimate();
+}
+
+function onDubFile() {
+  const file = dv.file.files[0];
+  dv.duration = null;
+  dv.error.textContent = "";
+  if (!file) { dv.fileInfo.textContent = ""; return updateEstimate(); }
+  const mb = (file.size / 1e6).toFixed(1);
+  const max = state.config.dub.max_mb;
+  if (file.size > max * 1e6) {
+    dv.fileInfo.textContent = `${file.name} is ${mb} MB, over the ${max} MB limit.`;
+    dv.fileInfo.className = "error small-text";
+    return updateEstimate();
+  }
+  dv.fileInfo.className = "muted small-text";
+  dv.fileInfo.textContent = `${file.name}, ${mb} MB. Reading length…`;
+  const probe = document.createElement(file.type.startsWith("audio/") ? "audio" : "video");
+  const url = URL.createObjectURL(file);
+  probe.preload = "metadata";
+  probe.onloadedmetadata = () => {
+    dv.duration = Number.isFinite(probe.duration) ? probe.duration : null;
+    URL.revokeObjectURL(url);
+    dv.fileInfo.textContent = `${file.name}, ${mb} MB${dv.duration ? `, ${Math.floor(dv.duration / 60)}:${String(Math.round(dv.duration % 60)).padStart(2, "0")} long` : ""}`;
+    updateEstimate();
+  };
+  probe.onerror = () => { URL.revokeObjectURL(url); dv.fileInfo.textContent = `${file.name}, ${mb} MB (couldn't read its length, so the estimate is unavailable)`; updateEstimate(); };
+  probe.src = url;
+}
+
+function selected(list) { return list.map((l) => l.querySelector("input")).filter((i) => i.checked).map((i) => i.value); }
+
+function updateEstimate() {
+  const languages = selected(dv.targets).length;
+  dv.estimate.className = "estimate";
+  if (!dv.duration) { dv.estimate.textContent = "Choose a file to see the estimated cost."; return; }
+  const rupees = Math.ceil(dv.duration) / 60 * state.config.dub.rupees_per_minute * languages;
+  dv.estimate.textContent = `Estimated cost: about ₹${rupees.toFixed(2)} (${Math.ceil(dv.duration)} s × ${languages} language${languages === 1 ? "" : "s"}, at ₹${state.config.dub.rupees_per_minute}/min).`;
+}
+
+let pendingUpload = null; // a created job whose upload failed, so the user can retry without making (and counting) another job
+
+async function onDubSubmit(event) {
+  event.preventDefault();
+  dv.error.textContent = "";
+  const file = dv.file.files[0];
+  if (!file) { dv.error.textContent = "Choose a recording first."; return; }
+  if (file.size > state.config.dub.max_mb * 1e6) { dv.error.textContent = `That file is over the ${state.config.dub.max_mb} MB limit.`; return; }
+  const targets = selected(dv.targets), exports = selected(dv.exports);
+  if (!targets.length) { dv.error.textContent = "Choose at least one language."; return; }
+  if (!exports.length) { dv.error.textContent = "Choose at least one output."; return; }
+  if (!dv.consent.checked) { dv.error.textContent = "Please confirm you have the right to dub this recording."; return; }
+  try {
+    let dub = pendingUpload && pendingUpload.file === file ? pendingUpload.dub : null;
+    if (!dub) {
+      dub = (await busy(dv.go, "Creating job…", () => api("/api/dub/create", { method: "POST", body: {
+        name: file.name, source_language: dv.source.value, targets, exports, voice: dv.voice.value,
+        speakers: Number(dv.speakers.value), consent: true,
+      } }))).dub;
+    }
+    pendingUpload = { dub, file };
+    dv.go.disabled = true;
+    await uploadMedia(dub, file);
+    pendingUpload = null;
+    dv.consent.checked = false; // consent is per recording, so ask again for the next one
+    dv.file.value = "";
+    dv.duration = null;
+    dv.fileInfo.textContent = "";
+    updateEstimate();
+    watchDub(dub, file.name);
+    loadDubs();
+  } catch (err) {
+    dv.error.textContent = err.message + (pendingUpload ? " Click Start dubbing to retry the upload (this won't create another job)." : "");
+  } finally {
+    dv.go.disabled = false;
+    dv.go.textContent = "Start dubbing";
+  }
+}
+
+function uploadMedia(dub, file) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/dub/upload?dub=${dub}`);
+    xhr.setRequestHeader("Content-Type", guessMime(file));
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) dv.go.textContent = `Uploading… ${Math.round((e.loaded / e.total) * 100)}%`;
+    };
+    xhr.upload.onload = () => { dv.go.textContent = "Starting dub…"; };
+    xhr.onerror = () => reject(new Error("The upload didn't finish. Check your connection."));
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
+      if (xhr.status === 401) { showAuth(); reject(new Error("Please log in")); }
+      else if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+      else reject(new Error(data.error || "Upload failed"));
+    };
+    xhr.send(file);
+  });
+}
+
+function watchDub(dub, name) {
+  stopDubPolling();
+  const mine = dubToken;
+  dv.current = { dub, name };
+  dv.job.replaceChildren(h("div", { class: "card" }, h("h3", {}, name || "Dubbing job"), h("p", { class: "muted" }, h("span", { class: "spinner" }), "Starting…")));
+  let failures = 0;
+  const started = Date.now();
+  const tick = async () => {
+    if (mine !== dubToken) return;
+    try {
+      const data = await api(`/api/dub/status?dub=${dub}`);
+      if (mine !== dubToken) return; // the user left this tab or opened another job
+      failures = 0;
+      paintDubJob(dub, name, data);
+      if (data.ready) { dv.current = null; return; }
+      if (Date.now() - started > 30 * 60_000) { toast("Still working. Open this job from Recent dubs later.", true); return; }
+    } catch (err) {
+      if (++failures >= 3) { dv.job.replaceChildren(errorCard(err.message, () => watchDub(dub, name))); return; }
+    }
+    dubTimer = setTimeout(tick, 8000);
+  };
+  tick();
+}
+
+function paintDubJob(dub, name, data) {
+  const labels = state.config.dub.exports;
+  const failed = data.status === "failed";
+  const working = !data.ready;
+  const step = ["completed", "partial_failure"].includes(data.status) && working ? "Preparing your files…" : data.step || data.status;
+  const rows = data.languages.map((language) => {
+    const platform = h("select", { "aria-label": `Where you posted the ${state.config.languages[language.language]} version` },
+      ["Instagram", "LinkedIn", "X", "Short video script"].map((p) => option(p, p)));
+    const log = h("button", { class: "btn small", type: "button" }, "I posted this");
+    log.addEventListener("click", async () => {
+      try {
+        const result = await busy(log, "Logging…", () => api("/api/log-post", { method: "POST", body: { platform: platform.value, language: language.language, tz_offset: tzOffset() } }));
+        log.textContent = "Logged ✓";
+        log.disabled = true;
+        await refreshMe();
+        showReward(result);
+      } catch (err) { toast(err.message, true); }
+    });
+    return h("div", { class: "lang-result" },
+      h("span", { class: "name" }, state.config.languages[language.language] || language.language),
+      language.downloads.map((d) => h("a", { href: d.url, target: "_blank", rel: "noopener noreferrer" }, `${labels[d.type] || d.type} ↗`)),
+      language.pending > 0 && h("span", { class: "muted small-text" }, `${language.pending} file${language.pending === 1 ? "" : "s"} still rendering…`),
+      language.downloads.length > 0 && h("span", { class: "btn-row" }, platform, log));
+  });
+  dv.job.replaceChildren(h("div", { class: "card" },
+    h("h3", {}, name || "Dubbing job"),
+    failed ? h("p", { class: "error" }, data.error || "Dubbing failed. You can try again with a different file.")
+      : h("div", {},
+        h("p", { class: "muted" }, working && h("span", { class: "spinner" }), data.status === "partial_failure" && !working ? "Some languages finished and some didn't." : step, working && data.progress < 100 ? ` (${data.progress}%)` : ""),
+        working && data.progress < 100 && meter(data.progress)),
+    rows.length > 0 && h("div", {}, rows),
+    h("p", { class: "muted small-text" }, "Download links expire after about 24 hours, so save your files.")));
+}
+
+async function loadDubs() {
+  try {
+    const { dubs } = await api("/api/dubs");
+    dv.recent.replaceChildren(dubs.length
+      ? h("ul", { class: "recent-drafts" }, dubs.map((d) => {
+        const item = h("button", { type: "button" }, h("b", {}, d.name), " · ", d.targets.map((t) => state.config.languages[t] || t).join(", "), " · ",
+          timeAgo(d.created_at.replace(" ", "T") + "Z"), !d.started ? " · upload not finished" : "");
+        item.addEventListener("click", () => d.started ? watchDub(d.id, d.name) : toast("That job never received its recording. Start a new one.", true));
+        return h("li", {}, item);
+      }))
+      : h("p", { class: "muted" }, "No dubs yet."));
+  } catch { /* optional */ }
 }
 
 setAuthMode("login");

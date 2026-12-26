@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS profiles (
     expertise TEXT NOT NULL DEFAULT '',
     audience TEXT NOT NULL DEFAULT '',
     goal TEXT NOT NULL DEFAULT '',
+    background TEXT NOT NULL DEFAULT '',
     voice TEXT NOT NULL DEFAULT 'Clear and practical',
     language TEXT NOT NULL DEFAULT 'en-IN'
 );
@@ -61,6 +62,19 @@ CREATE TABLE IF NOT EXISTS posts (
 );
 CREATE INDEX IF NOT EXISTS posts_user_date ON posts(user_id, local_date);
 CREATE UNIQUE INDEX IF NOT EXISTS posts_user_url ON posts(user_id, url) WHERE url != '';
+CREATE TABLE IF NOT EXISTS dubs (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    job_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    source_language TEXT NOT NULL,
+    targets TEXT NOT NULL,
+    exports TEXT NOT NULL,
+    upload_url TEXT NOT NULL DEFAULT '',
+    started INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS dubs_user ON dubs(user_id, created_at);
 CREATE TABLE IF NOT EXISTS awards (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     key TEXT NOT NULL,
@@ -99,6 +113,10 @@ def init() -> None:
     try:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
+        # Databases created before the resume import feature lack profiles.background.
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(profiles)")}
+        if "background" not in columns:
+            conn.execute("ALTER TABLE profiles ADD COLUMN background TEXT NOT NULL DEFAULT ''")
         conn.commit()
     finally:
         conn.close()

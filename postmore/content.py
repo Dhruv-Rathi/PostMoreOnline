@@ -26,6 +26,7 @@ def brief(profile: dict) -> str:
         f"- Field: {profile.get('field') or 'Not provided'}\n"
         f"- Other interests: {profile.get('interests') or 'Not provided'}\n"
         f"- Expertise: {profile.get('expertise') or 'Not provided'}\n"
+        f"- Background (facts from the creator's own resume): {profile.get('background') or 'Not provided'}\n"
         f"- Audience: {profile.get('audience') or 'Not provided'}\n"
         f"- Goal: {profile.get('goal') or 'Not provided'}\n"
         f"- Voice: {profile.get('voice') or 'Clear and practical'}"
@@ -50,26 +51,46 @@ def generate_post(profile: dict, idea: str, post_type: str, platform: str, tone:
     return sarvam.chat(system, user, temperature=0.75)
 
 
-FABRICATION_THRESHOLD = 0.5
+# Two separate questions work much better than one broad one (measured on example posts):
+#   "invented": backstory, struggles, results, numbers   -> invented 0.91-0.96, faithful 0.03
+#   "method":   made-up actions, techniques, causes      -> invented 0.54-0.87, faithful 0.03-0.07
+# Merging them into one wording weakened both, so each keeps its own threshold.
+FABRICATION_QUESTIONS = {
+    "invented": (0.5, "Does the post claim any personal experience, past belief, struggle, outcome, "
+                 "timeline or number that is NOT stated in creator_profile or creator_input? "
+                 "Restating the creator's input does not count."),
+    "method": (0.4, "Does the post say the creator took specific actions, used specific methods or techniques, "
+               "or had specific reasons or causes for a result, that are NOT stated in creator_profile or "
+               "creator_input? The creator's stated results and general advice or opinions do not count; "
+               "only made-up specifics about what they actually did or why it worked."),
+}
 
 
-def unsupported_claims(profile: dict, idea: str, context: str, post: str) -> float | None:
-    """Probability that the post states personal history or results the creator never gave.
+# Stock "fake backstory" openers that language models reach for. Observed repeatedly in real output
+# and not always caught by the model check, so they are matched directly. A phrase only counts as
+# invented if the creator did not write it themselves.
+BACKSTORY_PHRASES = (
+    "i used to think", "i used to believe", "i used to assume", "i hit a wall", "then i hit a wall",
+    "for years i", "i spent years", "i struggled for", "i almost quit", "i failed", "i was wrong about",
+)
 
-    Measured on examples: invented backstory 0.96, faithful post 0.03, mild embellishment 0.22.
-    Returns None if the check itself could not run (the post is then shown unchecked).
-    """
+
+def stock_backstory(post: str, creator_text: str) -> str | None:
+    """Return the first stock backstory phrase in the post that the creator did not supply."""
+    lowered, supplied = post.lower(), creator_text.lower()
+    return next((p for p in BACKSTORY_PHRASES if p in lowered and p not in supplied), None)
+
+
+def invents_details(profile: dict, idea: str, context: str, post: str) -> bool | None:
+    """True if the post states details the creator never gave; None if the check could not run."""
+    if stock_backstory(post, f"{brief(profile)}\n{idea}\n{context}"):
+        return True
     try:
         answers = sarvam.decide(
             {"creator_profile": brief(profile), "creator_input": idea, "trend_headline": context or None, "post": post},
-            {"invented": {
-                "type": "noul",
-                "instructions": "Does the post claim any personal experience, past belief, struggle, outcome, "
-                "timeline or number that is NOT stated in creator_profile or creator_input? "
-                "Restating the creator's input does not count.",
-            }},
+            {key: {"type": "noul", "instructions": text} for key, (_, text) in FABRICATION_QUESTIONS.items()},
         )
-        return float(answers["invented"].noul)
+        return any(float(answers[key].noul) >= limit for key, (limit, _) in FABRICATION_QUESTIONS.items())
     except sarvam.SarvamError:
         return None
 
@@ -83,14 +104,15 @@ def generate_checked(profile: dict, idea: str, post_type: str, platform: str, to
     post = ""
     for _ in range(2):
         post = generate_post(profile, idea, post_type, platform, tone, context, avoid)
-        risk = unsupported_claims(profile, idea, context, post)
-        if risk is None:
+        invented = invents_details(profile, idea, context, post)
+        if invented is None:
             return post, "unchecked"
-        if risk < FABRICATION_THRESHOLD:
+        if not invented:
             return post, "verified"
         avoid = (
-            "Your previous draft invented personal history or results. Rewrite using ONLY what the creator "
-            "wrote. No made-up past beliefs, struggles, turning points or numbers; keep it shorter if needed."
+            "Your previous draft invented details. Rewrite using ONLY what the creator wrote. Do not add made-up "
+            "personal history, struggles, numbers, or HOW or WHY something worked (methods, steps, causes) "
+            "unless the creator stated it. Keep it shorter if needed."
         )
     return post, "flagged"
 

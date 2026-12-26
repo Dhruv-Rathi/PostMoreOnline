@@ -204,6 +204,7 @@ def log_post(
     draft_id: int | None,
     tz_offset: int,
     now: datetime | None = None,
+    language: str = "en-IN",
 ) -> dict:
     url = (url or "").strip()
     if url:
@@ -211,7 +212,7 @@ def log_post(
         if parsed.scheme not in ("http", "https") or not parsed.netloc or len(url) > 500:
             raise ValueError("The post link must be a valid http(s) URL")
 
-    source, language, quality = "manual", "en-IN", None
+    source, quality = "manual", None
     if draft_id is not None:
         draft = conn.execute("SELECT * FROM drafts WHERE id = ? AND user_id = ?", (draft_id, user_id)).fetchone()
         if not draft:

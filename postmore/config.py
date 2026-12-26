@@ -76,3 +76,30 @@ VOICES = [
     "Warm and thoughtful",
     "Playful and witty",
 ]
+
+
+# --- Dubbing (Sarvam Content Studio) ---
+# Languages we offer for dubbing. The API calls Odia "or-IN" here, but "od-IN" elsewhere.
+DUB_LANGUAGES = {code: name for code, name in LANGUAGES.items() if code != "hi-Latn"}
+DUB_API_CODES = {"od-IN": "or-IN"}
+DUB_PRESET_VOICES = ["amit", "dev", "ishita", "kavya", "manan", "pooja", "priya", "rahul", "ratan", "ritu", "rohan", "shreya", "shubh", "simran", "sumit"]
+DUB_EXPORTS = {"video": "Dubbed video", "audio": "Dubbed audio", "srt": "Subtitles (SRT)"}
+DUB_MAX_TARGETS = 3
+RUPEES_PER_DUB_MINUTE = 40  # Sarvam pay-as-you-go rate per source minute, per target language
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(0, int(os.getenv(name, default)))
+    except ValueError:
+        return default
+
+
+def dub_max_bytes() -> int:
+    """Largest media file we accept for dubbing (protects disk and Sarvam credits)."""
+    return _env_int("POSTMORE_DUB_MAX_MB", 100) * 1_000_000
+
+
+def dub_daily_limit() -> int:
+    """Dubbing jobs one user may create per rolling 24 hours."""
+    return _env_int("POSTMORE_DUB_DAILY_LIMIT", 3)

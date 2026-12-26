@@ -4,6 +4,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import tempfile
 import threading
 import time
 from collections import defaultdict, deque
@@ -11,8 +12,11 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import auth, content, db, points, sarvam, trends
-from .config import LANGUAGES, PLATFORMS, POST_TYPES, STATIC_DIR, TONES, VOICES, load_env
+from . import auth, content, db, documents, dubbing, points, sarvam, trends
+from .config import (
+    DUB_EXPORTS, DUB_LANGUAGES, DUB_MAX_TARGETS, DUB_PRESET_VOICES, LANGUAGES, PLATFORMS, POST_TYPES,
+    RUPEES_PER_DUB_MINUTE, STATIC_DIR, TONES, VOICES, dub_daily_limit, dub_max_bytes, load_env,
+)
 
 COOKIE = "pm_session"
 MAX_JSON = 64_000
@@ -81,7 +85,7 @@ class Request:
 
 
 def profile_dict(row) -> dict:
-    return {k: row[k] for k in ("name", "field", "interests", "expertise", "audience", "goal", "voice", "language")}
+    return {k: row[k] for k in ("name", "field", "interests", "expertise", "audience", "goal", "background", "voice", "language")}
 
 
 def load_profile(user_id: int) -> dict:
@@ -122,6 +126,15 @@ def h_config(req):
         "tones": TONES,
         "voices": VOICES,
         "speech": sorted(code for code in LANGUAGES if code != "hi-Latn"),
+        "dub": {
+            "languages": DUB_LANGUAGES,
+            "exports": DUB_EXPORTS,
+            "voices": DUB_PRESET_VOICES,
+            "max_targets": DUB_MAX_TARGETS,
+            "max_mb": dub_max_bytes() // 1_000_000,
+            "daily_limit": dub_daily_limit(),
+            "rupees_per_minute": RUPEES_PER_DUB_MINUTE,
+        },
     }
 
 
@@ -178,13 +191,14 @@ def h_profile(req):
         "expertise": req.text("expertise", 200),
         "audience": req.text("audience", 120),
         "goal": req.text("goal", 200),
+        "background": req.text("background", 1500),
         "voice": req.choice("voice", VOICES, VOICES[0]),
         "language": req.choice("language", LANGUAGES, "en-IN"),
     }
     with db.db() as conn:
         conn.execute(
             "UPDATE profiles SET name=:name, field=:field, interests=:interests, expertise=:expertise, "
-            "audience=:audience, goal=:goal, voice=:voice, language=:language WHERE user_id=:uid",
+            "audience=:audience, goal=:goal, background=:background, voice=:voice, language=:language WHERE user_id=:uid",
             {**values, "uid": req.user["id"]},
         )
     return {"profile": values}
@@ -323,7 +337,7 @@ def h_log_post(req):
         with db.db() as conn:
             return points.log_post(
                 conn, req.user["id"], platform=platform, url=req.text("url", 500),
-                draft_id=_draft_id(req), tz_offset=req.tz,
+                draft_id=_draft_id(req), tz_offset=req.tz, language=req.choice("language", LANGUAGES, "en-IN"),
             )
     except ValueError as error:
         raise ApiError(str(error)) from None
@@ -349,6 +363,134 @@ def h_drafts(req):
     return {"drafts": [dict(r) for r in rows]}
 
 
+
+# --- Document AI: import a resume into the profile ------------------------------------
+
+# job id -> (user id, created). Lets a user poll only their own jobs; lost on restart, which is fine.
+DOC_JOBS: dict[str, tuple[int, float]] = {}
+
+
+def h_import_document(req):
+    LIMITER.check(f"doc:{req.user['id']}", 6, 3600)
+    found = documents.sniff(req.raw, req.query.get("name", "document")[:120])
+    if not found:
+        raise ApiError("Upload a PDF, PNG, JPG or DOCX file", 415)
+    mime, filename = found
+    job_id = sarvam.doc_extract_start(req.raw, filename, mime, documents.SCHEMA)
+    now = time.time()
+    for stale in [j for j, (_, made) in DOC_JOBS.items() if now - made > 3600]:
+        del DOC_JOBS[stale]
+    DOC_JOBS[job_id] = (req.user["id"], now)
+    return {"job": job_id}
+
+
+def h_import_status(req):
+    job_id = req.query.get("job", "")
+    owner = DOC_JOBS.get(job_id)
+    if not owner or owner[0] != req.user["id"]:
+        raise ApiError("Import not found", 404)
+    status = sarvam.doc_status(job_id)
+    if status["status"] == "completed":
+        del DOC_JOBS[job_id]
+        suggestions = documents.to_profile(status["result"])
+        if not any(suggestions.values()):
+            raise ApiError("We couldn't find profile details in that file", 422)
+        return {"status": "completed", "profile": suggestions}
+    if status["status"] == "failed":
+        del DOC_JOBS[job_id]
+        raise ApiError("Sarvam couldn't read that document", 422)
+    return {"status": "running"}
+
+
+# --- Dubbing --------------------------------------------------------------------------
+
+
+def _owned_dub(conn, user_id, req_query):
+    try:
+        dub_id = int(req_query.get("dub", ""))
+    except ValueError:
+        raise ApiError("Dub job not found", 404) from None
+    row = conn.execute("SELECT * FROM dubs WHERE id = ? AND user_id = ?", (dub_id, user_id)).fetchone()
+    if not row:
+        raise ApiError("Dub job not found", 404)
+    return row
+
+
+def h_dub_create(req):
+    try:
+        request = dubbing.validate(req.body)
+    except ValueError as error:
+        raise ApiError(str(error)) from None
+    with db.db() as conn:
+        recent = conn.execute(
+            "SELECT COUNT(*) FROM dubs WHERE user_id = ? AND created_at > datetime('now', '-1 day')", (req.user["id"],)
+        ).fetchone()[0]
+    if recent >= dub_daily_limit():
+        raise ApiError(f"Daily dubbing limit reached ({dub_daily_limit()} jobs per 24 hours)", 429)
+    job_id, upload_url = sarvam.dub_create(**dubbing.api_options(request))
+    with db.db() as conn:
+        dub_id = conn.execute(
+            "INSERT INTO dubs (user_id, job_id, name, source_language, targets, exports, upload_url) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (req.user["id"], job_id, request["name"], request["source"], json.dumps(request["targets"]),
+             json.dumps(request["exports"]), upload_url),
+        ).lastrowid
+    return {"dub": dub_id, "max_mb": dub_max_bytes() // 1_000_000}
+
+
+def h_dub_upload(req):
+    """Stream the recording to disk, send it to Sarvam's storage, then start the job."""
+    with db.db() as conn:
+        row = _owned_dub(conn, req.user["id"], req.query)
+    if row["started"] or not row["upload_url"]:
+        raise ApiError("This job already has its recording")
+    length = int(req.handler.headers.get("Content-Length") or 0)
+    with tempfile.TemporaryFile() as spool:  # a long video never sits in memory, and the file is deleted afterwards
+        remaining = length
+        while remaining > 0:
+            chunk = req.handler.rfile.read(min(1 << 20, remaining))
+            if not chunk:
+                raise ApiError("The upload was interrupted; please try again")
+            spool.write(chunk)
+            remaining -= len(chunk)
+        spool.seek(0)
+        sarvam.dub_upload(row["upload_url"], spool, req.handler.headers.get("Content-Type"))
+    sarvam.dub_start(row["job_id"])
+    with db.db() as conn:
+        conn.execute("UPDATE dubs SET started = 1, upload_url = '' WHERE id = ?", (row["id"],))
+    return {"ok": True}
+
+
+def h_dub_status(req):
+    with db.db() as conn:
+        row = _owned_dub(conn, req.user["id"], req.query)
+    if not row["started"]:
+        return {"status": "not_started", "progress": 0, "step": "Waiting for your recording", "error": "", "languages": [], "targets": [], "ready": False}
+    status = sarvam.dub_status(row["job_id"])
+    languages = dubbing.group_exports(status["exports"])
+    targets = json.loads(row["targets"])
+    return {
+        "status": status["status"],
+        "progress": status["progress"],
+        "step": status["step"],
+        "error": status["error"],
+        "languages": languages,
+        "targets": targets,
+        "ready": dubbing.is_ready(status["status"], languages, targets),
+    }
+
+
+def h_dubs(req):
+    with db.db() as conn:
+        rows = conn.execute(
+            "SELECT id, created_at, name, targets, started FROM dubs WHERE user_id = ? ORDER BY id DESC LIMIT 10",
+            (req.user["id"],),
+        ).fetchall()
+    return {"dubs": [
+        {"id": r["id"], "created_at": r["created_at"], "name": r["name"], "targets": json.loads(r["targets"]), "started": bool(r["started"])}
+        for r in rows
+    ]}
+
+
 # method, path -> (handler, needs_login, body_kind, rate bucket)
 ROUTES = {
     ("GET", "/api/config"): (h_config, False, None, None),
@@ -366,6 +508,12 @@ ROUTES = {
     ("POST", "/api/translate"): (h_translate, True, "json", "ai"),
     ("POST", "/api/speak"): (h_speak, True, "json", "ai"),
     ("POST", "/api/transcribe"): (h_transcribe, True, "audio", "ai"),
+    ("POST", "/api/import-document"): (h_import_document, True, "doc", "ai"),
+    ("GET", "/api/import-status"): (h_import_status, True, None, "ai"),
+    ("POST", "/api/dub/create"): (h_dub_create, True, "json", "ai"),
+    ("POST", "/api/dub/upload"): (h_dub_upload, True, "media", None),
+    ("GET", "/api/dub/status"): (h_dub_status, True, None, None),
+    ("GET", "/api/dubs"): (h_dubs, True, None, None),
     ("POST", "/api/log-post"): (h_log_post, True, "json", None),
     ("GET", "/api/progress"): (h_progress, True, None, None),
     ("GET", "/api/leaderboard"): (h_leaderboard, True, None, None),
@@ -450,12 +598,18 @@ class Handler(BaseHTTPRequestHandler):
             body, raw = {}, b""
             if body_kind:
                 length = int(self.headers.get("Content-Length") or 0)
-                cap = MAX_AUDIO if body_kind == "audio" else MAX_JSON
+                cap = {"json": MAX_JSON, "audio": MAX_AUDIO, "doc": documents.MAX_BYTES, "media": dub_max_bytes()}[body_kind]
                 if length > cap:
-                    raise ApiError("Request is too large", 413)
-                raw = self.rfile.read(length)
+                    raise ApiError(f"That file is too large (limit {cap // 1_000_000} MB)" if body_kind != "json" else "Request is too large", 413)
+                kind = self.headers.get("Content-Type", "").lower()
+                if body_kind == "media":
+                    # The handler streams this body itself so a long video never has to fit in memory.
+                    if length <= 0 or not kind.startswith(("video/", "audio/")):
+                        raise ApiError("Upload a video or audio file", 415)
+                else:
+                    raw = self.rfile.read(length)
                 if body_kind == "json":
-                    if "application/json" not in self.headers.get("Content-Type", ""):
+                    if "application/json" not in kind:
                         raise ApiError("Expected JSON", 415)
                     try:
                         body = json.loads(raw or b"{}")
@@ -463,7 +617,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ApiError("Invalid JSON") from None
                     if not isinstance(body, dict):
                         raise ApiError("Invalid JSON")
-                elif not self.headers.get("Content-Type", "").lower().startswith("audio/"):
+                elif body_kind == "audio" and not kind.startswith("audio/"):
                     raise ApiError("Expected audio", 415)
             self.send_json(200, handler(Request(self, user, query, body, raw)))
         except ApiError as error:

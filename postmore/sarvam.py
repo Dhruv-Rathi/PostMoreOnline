@@ -2,7 +2,7 @@
 
 Products used: Sarvam 105B chat, EmbeddingGemma 2 embeddings, Sarvam Prism decisions,
 Saaras speech-to-text, Sarvam Translate / Mayura translation, language identification,
-and Bulbul text-to-speech.
+Bulbul text-to-speech, Document AI (Extract) and Dubbing.
 """
 
 import json
@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
 import httpx
+import pydantic
 from sarvamai import SarvamAI
 from sarvamai.core.api_error import ApiError
 
@@ -275,3 +276,97 @@ def speak(text: str, language: str) -> str:
     if not response.audios:
         raise SarvamError("Sarvam returned no audio")
     return response.audios[0]
+
+
+# --- Document AI (Extract) ---------------------------------------------------------
+
+DOC_TERMINAL = {"completed", "partially_completed", "failed", "rejected"}
+
+
+@_guard
+def doc_extract_start(raw: bytes, filename: str, mime: str, schema: dict, language: str = "en-IN") -> str:
+    """Start an Extract job and return its job id. Results arrive later via doc_status()."""
+    import io
+
+    job = client().doc_ai.extract(
+        file=[(filename, io.BytesIO(raw), mime)],
+        schema=json.dumps(schema),
+        language=language,
+        output_format="json",
+    )
+    return job.job_id
+
+
+@_guard
+def doc_status(job_id: str) -> dict:
+    """Return {"status": pending|running|completed|failed, "result": dict|None}."""
+    status = client().doc_ai.get_status(job_id=job_id).status
+    if status not in DOC_TERMINAL:
+        return {"status": "running", "result": None}
+    if status == "failed" or status == "rejected":
+        return {"status": "failed", "result": None}
+    result = client().doc_ai.get_results(job_id=job_id).result
+    return {"status": "completed", "result": result if isinstance(result, dict) else {}}
+
+
+# --- Dubbing -----------------------------------------------------------------------
+
+DUB_TERMINAL = {"completed", "partial_failure", "failed", "deleted"}
+
+
+@_guard
+def dub_create(**options) -> tuple[str, str]:
+    """Create a dubbing job. Returns (job_id, signed upload_url)."""
+    created = client().dubbing.create(**options)
+    return created.data.job_id, created.data.upload_url
+
+
+@_guard
+def dub_upload(upload_url: str, file, content_type: str | None) -> None:
+    """Send the media to the signed storage URL (never sends our API key there)."""
+    response = client().dubbing.upload(upload_url, file, content_type=content_type)
+    if response.status_code >= 300:
+        raise SarvamError("Uploading the file to Sarvam failed; please try again")
+
+
+@_guard
+def dub_start(job_id: str) -> None:
+    """Start a dubbing job.
+
+    The docs and SDK say start() returns data.job_id, but the API actually replies
+    {"project_id": ..., "task_submitted": true}, so the SDK raises a validation error even though
+    the job started. We accept that specific reply, and otherwise confirm via live status.
+    """
+    try:
+        client().dubbing.start(job_id=job_id)
+        return
+    except pydantic.ValidationError as error:
+        replies = [item.get("input") for item in error.errors()]
+        if not any(isinstance(r, dict) and r.get("task_submitted") is True for r in replies):
+            if client().dubbing.get_live_status(job_id=job_id).data.status == "not_started":
+                raise SarvamError("Dubbing could not be started") from None
+
+
+@_guard
+def dub_status(job_id: str) -> dict:
+    live = client().dubbing.get_live_status(job_id=job_id).data
+    result = {
+        "status": live.status,
+        "progress": live.progress or 0,
+        "step": live.current_step_label or "",
+        "error": live.error_message or "",
+        "exports": [],
+    }
+    if live.status in ("completed", "partial_failure"):
+        # limit defaults to 5, which silently truncates multi-language jobs
+        entries = client().dubbing.get_export_status(job_id=job_id, limit=100).data.exports
+        result["exports"] = [
+            {
+                "language": entry.target_language,
+                "type": entry.export_type,
+                "status": entry.status,
+                "url": getattr(entry, "download_url", None),
+            }
+            for entry in entries
+        ]
+    return result

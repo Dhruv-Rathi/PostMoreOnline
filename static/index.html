@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PostMoreOnline — build your personal brand</title>
+  <meta name="description" content="See what's trending in your field, turn it into content in your voice and language, and build a posting habit that earns points.">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <div id="modal-root"></div>
+
+  <section id="auth-view" class="auth" hidden>
+    <div class="auth-card">
+      <h1 class="logo">Post<span>More</span>Online</h1>
+      <p class="auth-pitch">See what's trending in your field. Turn it into content in your voice, in your language. Build a habit that earns points.</p>
+      <div class="seg" role="tablist" aria-label="Account">
+        <button type="button" role="tab" id="tab-login" aria-selected="true">Log in</button>
+        <button type="button" role="tab" id="tab-signup" aria-selected="false">Sign up</button>
+      </div>
+      <form id="auth-form" novalidate>
+        <label for="auth-username">Username</label>
+        <input id="auth-username" name="username" autocomplete="username" required minlength="3" maxlength="24" pattern="[A-Za-z0-9_]+" placeholder="letters, numbers, underscores">
+        <label for="auth-password">Password</label>
+        <input id="auth-password" name="password" type="password" autocomplete="current-password" required minlength="8" maxlength="200" placeholder="at least 8 characters">
+        <p id="auth-error" class="error" role="alert"></p>
+        <button class="btn primary wide" type="submit" id="auth-submit">Log in</button>
+      </form>
+    </div>
+  </section>
+
+  <div id="app" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="logo small" href="#radar" aria-label="PostMoreOnline home">Post<span>More</span>Online</a>
+        <nav id="nav" class="nav" aria-label="Main">
+          <a href="#radar" data-view="radar">Radar</a>
+          <a href="#create" data-view="create">Create</a>
+          <a href="#trend" data-view="trend">Start a trend</a>
+          <a href="#progress" data-view="progress">Progress</a>
+          <a href="#profile" data-view="profile">Profile</a>
+        </nav>
+        <div class="me">
+          <span class="pill" id="pill-streak" title="Current posting streak">🔥 <b>0</b></span>
+          <span class="pill points" id="pill-points" title="Total points">⭐ <b>0</b></span>
+          <button type="button" class="btn ghost small" id="logout">Log out</button>
+        </div>
+      </div>
+    </header>
+    <main class="page">
+      <section id="view-radar" data-view="radar" hidden></section>
+      <section id="view-create" data-view="create" hidden></section>
+      <section id="view-trend" data-view="trend" hidden></section>
+      <section id="view-progress" data-view="progress" hidden></section>
+      <section id="view-profile" data-view="profile" hidden></section>
+    </main>
+    <footer class="footer">Powered by Sarvam AI — Sarvam 105B, EmbeddingGemma, Prism, Saaras, Translate, language ID &amp; Bulbul.</footer>
+  </div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

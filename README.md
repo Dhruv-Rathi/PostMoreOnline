@@ -9,6 +9,8 @@ Build a personal brand without staring at a blank page. PostMoreOnline shows wha
 | **Radar** | Live trends for your field and interests (Google News, Hacker News, dev.to), ranked for you. Sarvam explains each theme, gives you an angle you can credibly take, and points out gaps nobody is covering. |
 | **Create** | Dictate or type an idea → a post for LinkedIn, X, an X thread, Instagram or a short-video script. Score it, make it stronger, translate it into 11 Indian languages (or Hinglish), listen to it, and log it when you've posted. |
 | **Start a trend** | Original trend concepts with a hashtag, repeatable format and a 7-day series, built from the gaps in today's conversation. |
+| **Dub** | Upload a video or audio recording and Sarvam Dubbing translates it into up to 3 other Indian languages, keeping your own voice (or a preset voice). Download the dubbed video, audio and subtitles, then log each language you post in. |
+| **Profile** | Your field, audience and voice. **Import your resume** (PDF, image or DOCX) and Document AI fills in your field, topics, expertise and a *Background* of real facts. Posts can use those facts and nothing else about you. |
 | **Progress** | Points, streaks, weekly consistency, badges, a posting calendar and a leaderboard. |
 
 ### Points
@@ -21,13 +23,15 @@ Posts are self-reported, so the daily cap and one-draft/one-link-once rules keep
 | --- | --- |
 | **Sarvam 105B** (`sarvam-105b`) | Post writing, trend insights, trend-starter concepts, rewrites |
 | **EmbeddingGemma 2** (`/v2/embeddings`) | Ranking trends by similarity to your interests; merging near-duplicate headlines |
-| **Sarvam Prism** (Decisions API) | The post coach (hook, specificity, call to action, human voice, 1–5 quality) and a **fact check** that catches drafts inventing details you never gave |
+| **Sarvam Prism** (Decisions API) | The post coach (hook, specificity, call to action, human voice, 1–5 quality) and a **fact check** that catches drafts inventing backstory, results or methods you never gave |
 | **Saaras v4** | Voice dictation in any Indian language; optionally straight to English or code-mixed |
 | **Sarvam Translate / Mayura** | 11 languages, plus Hinglish in Roman script |
 | **Language identification** | Detects the source language before translating |
 | **Bulbul v4 Flash** | Listen to any post in its own language |
+| **Document AI** (Extract) | Reads a resume into profile fields and background facts |
+| **Dubbing** | Translates your recordings into other languages with your voice cloned |
 
-Not yet used: Voice Cloning, Dubbing, Document AI, Voice Agents.
+Not used: the standalone Voice Cloning API and Voice Agents (Dubbing does its own voice cloning).
 
 ## Run
 
@@ -40,20 +44,20 @@ python app.py                                    # http://127.0.0.1:8000
 ```
 
 Create an account in the browser (data is stored locally in `data/postmore.db`).
-Optional env vars: `PORT` (default 8000), `HOST` (default 127.0.0.1), `POSTMORE_DB`, `POSTMORE_ALLOWED_HOSTS` (comma-separated, only needed if you serve it from another hostname).
+Optional env vars: `PORT` (default 8000), `HOST` (default 127.0.0.1), `POSTMORE_DB`, `POSTMORE_ALLOWED_HOSTS` (comma-separated, only needed if you serve it from another hostname), `POSTMORE_DUB_MAX_MB` (default 100) and `POSTMORE_DUB_DAILY_LIMIT` (dubbing jobs per user per 24 h, default 3).
 
 ## Test
 
 ```bash
 python -m unittest discover -s tests -v
 ```
-Covers the scoring rules, streaks, weekly bonuses, the daily cap, duplicate/forgery guards, and auth. These run offline and don't call Sarvam.
+Covers scoring, streaks, weekly bonuses, the daily cap, duplicate/forgery guards, auth, resume parsing, dubbing validation and readiness, the fact-check guard, the database migration, and the dubbing upload path over real HTTP. Sarvam is faked in these tests, so they run offline and spend nothing.
 
 ## Layout
 
 ```
 app.py             entry point
-postmore/          server, auth, db, sarvam (all API calls), trends, content (prompts), points
+postmore/          server, auth, db, sarvam (all API calls), trends, content (prompts), points, documents (resume import), dubbing
 static/            index.html, app.css, app.js (no framework, no inline scripts; strict CSP)
 tests/             unit tests
 sarvam_chat.py     the original one-call quickstart script
@@ -62,3 +66,7 @@ sarvam_chat.py     the original one-call quickstart script
 ## Notes
 - Trends come from free, keyless public feeds. Sarvam has no live-web API, so it ranks and interprets what these feeds return; it doesn't discover trends itself.
 - Every AI endpoint is login-protected and rate-limited per user to protect your Sarvam credits.
+- **Dubbing costs real money** (about ₹40 per minute of source media, per language). The UI shows an estimate before you start, requires a consent checkbox (voice cloning), and the server caps file size and jobs per day.
+- **Privacy:** a resume you import is sent to Sarvam Document AI, which retains processed documents for about 8 days. We never store the file, only the profile fields you choose to save. Recordings you dub are sent to Sarvam too.
+- **Honesty checks are probabilistic.** The fact-check (a Prism model check plus a guard for stock "I used to think…" openers) catches most invented backstory and methods, regenerates once, and flags what remains. It is not a guarantee, so the UI tells you to review before posting.
+- The Dubbing SDK's `start()` call raises a parsing error even though the job starts (the API replies `{project_id, task_submitted}`, the SDK expects `data.job_id`). `postmore/sarvam.py` handles this; worth reporting to support@sarvam.ai.

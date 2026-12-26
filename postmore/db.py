@@ -74,6 +74,12 @@ CREATE TABLE IF NOT EXISTS dubs (
     upload_url TEXT NOT NULL DEFAULT '',
     started INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS usage (
+    day TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    n INTEGER NOT NULL,
+    PRIMARY KEY (day, kind)
+);
 CREATE INDEX IF NOT EXISTS dubs_user ON dubs(user_id, created_at);
 CREATE TABLE IF NOT EXISTS awards (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -103,6 +109,24 @@ def db():
         raise
     finally:
         conn.close()
+
+
+def take(kind: str, limit: int) -> bool:
+    """Atomically use one unit of today's app-wide allowance; False once it is spent."""
+    if limit <= 0:
+        return False
+    with db() as conn:
+        return conn.execute(
+            "INSERT INTO usage (day, kind, n) VALUES (date('now'), ?, 1) "
+            "ON CONFLICT (day, kind) DO UPDATE SET n = n + 1 WHERE n < ?",
+            (kind, limit),
+        ).rowcount == 1
+
+
+def used(kind: str) -> int:
+    with db() as conn:
+        row = conn.execute("SELECT n FROM usage WHERE day = date('now') AND kind = ?", (kind,)).fetchone()
+    return row["n"] if row else 0
 
 
 def init() -> None:

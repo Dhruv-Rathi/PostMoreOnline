@@ -43,21 +43,44 @@ echo 'SARVAM_API_KEY=your-key-here' > .env      # .env is git-ignored
 python app.py                                    # http://127.0.0.1:8000
 ```
 
-Create an account in the browser (data is stored locally in `data/postmore.db`).
-Optional env vars: `PORT` (default 8000), `HOST` (default 127.0.0.1), `POSTMORE_DB`, `POSTMORE_ALLOWED_HOSTS` (comma-separated, only needed if you serve it from another hostname), `POSTMORE_DUB_MAX_MB` (default 100) and `POSTMORE_DUB_DAILY_LIMIT` (dubbing jobs per user per 24 h, default 3).
+No sign-up: each browser gets its own private session through a cookie, and data is stored in `data/postmore.db`. Clearing cookies starts over with a new profile.
+Optional env vars: `PORT` (default 8000), `HOST` (default 127.0.0.1), `POSTMORE_DB`, `POSTMORE_ALLOWED_HOSTS` (comma-separated, only needed if you serve it from another hostname), and the spending limits below.
+
+| Limit | Default | Applies to |
+| --- | --- | --- |
+| `POSTMORE_DUB_MAX_SECONDS` | 60 | Length of each recording |
+| `POSTMORE_DUB_MAX_MB` | 100 | Size of each recording |
+| `POSTMORE_DUB_DAILY_LIMIT` | 3 | Dubs per visitor per 24 h |
+| `POSTMORE_DUB_TOTAL_DAILY_LIMIT` | 10 | Dubs for the whole app per UTC day (0 turns dubbing off) |
+| `POSTMORE_AI_TOTAL_DAILY_LIMIT` | 3000 | AI requests for the whole app per UTC day |
+
+## Deploy to Fly.io
+
+App names are global. If `postmoreonline` is taken, change it in `fly.toml` and below.
+
+```bash
+brew install flyctl
+fly auth signup                                          # or: fly auth login
+fly apps create postmoreonline
+fly volumes create data --size 1 --region sin --yes      # keeps the database across restarts
+grep '^SARVAM_API_KEY=' .env | fly secrets import --stage
+fly deploy --ha=false                                    # one machine, because the database is one file
+```
+
+The app is then live at `https://postmoreonline.fly.dev`. Use `fly logs` to watch it and `fly apps destroy postmoreonline` to remove it.
 
 ## Test
 
 ```bash
 python -m unittest discover -s tests -v
 ```
-Covers scoring, streaks, weekly bonuses, the daily cap, duplicate/forgery guards, auth, resume parsing, dubbing validation and readiness, the fact-check guard, the database migration, and the dubbing upload path over real HTTP. Sarvam is faked in these tests, so they run offline and spend nothing.
+Covers scoring, streaks, weekly bonuses, the daily cap, duplicate/forgery guards, visitor sessions, app-wide spending limits, resume parsing, dubbing validation and readiness, the fact-check guard, the database migration, and the dubbing upload path over real HTTP. Sarvam is faked in these tests, so they run offline and spend nothing.
 
 ## Layout
 
 ```
 app.py             entry point
-postmore/          server, auth, db, sarvam (all API calls), trends, content (prompts), points, documents (resume import), dubbing
+postmore/          server, auth (visitor sessions), media (recording length), db, sarvam (all API calls), trends, content (prompts), points, documents (resume import), dubbing
 static/            index.html, app.css, app.js (no framework, no inline scripts; strict CSP)
 tests/             unit tests
 sarvam_chat.py     the original one-call quickstart script
@@ -65,8 +88,8 @@ sarvam_chat.py     the original one-call quickstart script
 
 ## Notes
 - Trends come from free, keyless public feeds. Sarvam has no live-web API, so it ranks and interprets what these feeds return; it doesn't discover trends itself.
-- Every AI endpoint is login-protected and rate-limited per user to protect your Sarvam credits.
-- **Dubbing costs real money** (about ₹40 per minute of source media, per language). The UI shows an estimate before you start, requires a consent checkbox (voice cloning), and the server caps file size and jobs per day.
+- Visitors are anonymous, so per-visitor limits can be dodged by clearing cookies. The app-wide daily limits are what bound spending of your Sarvam credits.
+- **Dubbing costs real money** (about ₹40 per minute of source media, per language). The UI shows an estimate before you start, requires a consent checkbox (voice cloning), and the server caps recording length, file size and jobs per day.
 - **Privacy:** a resume you import is sent to Sarvam Document AI, which retains processed documents for about 8 days. We never store the file, only the profile fields you choose to save. Recordings you dub are sent to Sarvam too.
 - **Honesty checks are probabilistic.** The fact-check (a Prism model check plus a guard for stock "I used to think…" openers) catches most invented backstory and methods, regenerates once, and flags what remains. It is not a guarantee, so the UI tells you to review before posting.
 - The Dubbing SDK's `start()` call raises a parsing error even though the job starts (the API replies `{project_id, task_submitted}`, the SDK expects `data.job_id`). `postmore/sarvam.py` handles this; worth reporting to support@sarvam.ai.

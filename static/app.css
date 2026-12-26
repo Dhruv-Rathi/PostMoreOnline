@@ -78,14 +78,6 @@ textarea { min-height: 130px; resize: vertical; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 3s; } * { scroll-behavior: auto !important; } }
 
-/* auth */
-.auth { min-height: 100vh; display: grid; place-items: center; padding: 1rem; }
-.auth-card { width: min(420px, 100%); background: var(--card); border: 1px solid var(--line); border-radius: 20px; padding: 2rem; box-shadow: var(--shadow); }
-.auth-pitch { color: var(--muted); }
-.seg { display: grid; grid-template-columns: 1fr 1fr; background: var(--bg); border-radius: 10px; padding: 3px; margin: 1rem 0 .2rem; }
-.seg button { font: inherit; font-weight: 650; border: 0; background: transparent; color: var(--muted); padding: .5rem; border-radius: 8px; cursor: pointer; }
-.seg button[aria-selected="true"] { background: var(--card); color: var(--ink); box-shadow: 0 1px 3px #0002; }
-
 /* radar */
 .insight { border-left: 4px solid var(--accent); }
 .themes { margin-top: 1rem; }

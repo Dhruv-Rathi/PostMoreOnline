@@ -100,6 +100,23 @@ def dub_max_bytes() -> int:
     return _env_int("POSTMORE_DUB_MAX_MB", 100) * 1_000_000
 
 
+def dub_max_seconds() -> int:
+    """Longest recording we dub. Dubbing is billed by length, so this bounds the cost of a job."""
+    return _env_int("POSTMORE_DUB_MAX_SECONDS", 60)
+
+
 def dub_daily_limit() -> int:
-    """Dubbing jobs one user may create per rolling 24 hours."""
+    """Dubbing jobs one visitor may start per rolling 24 hours."""
     return _env_int("POSTMORE_DUB_DAILY_LIMIT", 3)
+
+
+# Visitors are anonymous, so per-visitor limits can be dodged by clearing cookies.
+# These two apply to the whole app and are what actually bounds spending.
+def dub_total_daily_limit() -> int:
+    """Dubbing jobs the whole app may start per UTC day. 0 turns dubbing off."""
+    return _env_int("POSTMORE_DUB_TOTAL_DAILY_LIMIT", 10)
+
+
+def ai_total_daily_limit() -> int:
+    """AI requests the whole app may serve per UTC day."""
+    return _env_int("POSTMORE_AI_TOTAL_DAILY_LIMIT", 3000)

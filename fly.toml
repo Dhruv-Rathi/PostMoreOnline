@@ -1,0 +1,23 @@
+# App names are global on Fly. If "postmoreonline" is taken, change it here.
+app = "postmoreonline"
+primary_region = "sin" # Singapore, the closest region to India
+
+[env]
+  POSTMORE_DUB_MAX_SECONDS = "60"
+  POSTMORE_DUB_TOTAL_DAILY_LIMIT = "5" # at most 5 x 60 s x 3 languages = about Rs 600 a day
+  POSTMORE_AI_TOTAL_DAILY_LIMIT = "3000"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "suspend" # sleeps when idle, wakes on the next visit
+  auto_start_machines = true
+  min_machines_running = 0
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
+
+[mounts]
+  source = "data"
+  destination = "/data"

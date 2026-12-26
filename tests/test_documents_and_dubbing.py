@@ -1,4 +1,5 @@
 import http.client
+import io
 import json
 import os
 import sqlite3
@@ -6,11 +7,22 @@ import sys
 import tempfile
 import threading
 import unittest
+import wave
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from postmore import db, documents, dubbing, points, sarvam, server  # noqa: E402
+from postmore import db, documents, dubbing, media, points, sarvam, server  # noqa: E402
+
+
+def wav(seconds: int) -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(1)
+        out.setframerate(8000)
+        out.writeframes(b"\x80" * 8000 * seconds)
+    return buffer.getvalue()
 
 
 class DocumentRules(unittest.TestCase):
@@ -170,7 +182,7 @@ class MigrationAndPoints(unittest.TestCase):
             try:
                 db.init()
                 with db.db() as conn:
-                    user = auth.create_user(conn, "poly_glot", "a long enough password")
+                    user = auth.create_guest(conn)
                     day = datetime(2026, 12, 21, 9, tzinfo=timezone.utc)
                     points.log_post(conn, user, platform="Instagram", url="", draft_id=None, tz_offset=0, now=day, language="en-IN")
                     result = points.log_post(conn, user, platform="Instagram", url="", draft_id=None, tz_offset=0,
@@ -189,6 +201,9 @@ class ServerFlows(unittest.TestCase):
         os.environ["POSTMORE_DB"] = str(Path(cls.dir.name) / "srv.db")
         os.environ["POSTMORE_DUB_MAX_MB"] = "2"
         os.environ["POSTMORE_DUB_DAILY_LIMIT"] = "2"
+        os.environ["POSTMORE_DUB_MAX_SECONDS"] = "30"
+        cls.real_duration = media.duration
+        media.duration = lambda path, stop_after: 13.0  # most tests upload random bytes, not real audio
         db.init()
         cls.calls = {"upload": [], "start": [], "create": [], "extract": []}
         cls.saved = {n: getattr(sarvam, n) for n in ("dub_create", "dub_upload", "dub_start", "dub_status", "doc_extract_start", "doc_status")}
@@ -215,18 +230,21 @@ class ServerFlows(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.httpd.shutdown()
+        cls.httpd.server_close()
+        media.duration = cls.real_duration
         for name, fn in cls.saved.items():
             setattr(sarvam, name, fn)
-        for key in ("POSTMORE_DB", "POSTMORE_DUB_MAX_MB", "POSTMORE_DUB_DAILY_LIMIT"):
+        for key in ("POSTMORE_DB", "POSTMORE_DUB_MAX_MB", "POSTMORE_DUB_DAILY_LIMIT", "POSTMORE_DUB_MAX_SECONDS"):
             os.environ.pop(key, None)
         cls.dir.cleanup()
 
-    def request(self, method, path, body=None, *, cookie=None, ctype="application/json", raw=None):
+    def request(self, method, path, body=None, *, cookie=None, ctype="application/json", raw=None, extra=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
         headers = {"Content-Type": ctype} if data is not None else {}
         if cookie:
             headers["Cookie"] = cookie
+        headers.update(extra or {})
         try:
             conn.request(method, path, data, headers)
             response = conn.getresponse()
@@ -236,7 +254,7 @@ class ServerFlows(unittest.TestCase):
             conn.close()
 
     def login(self, name):
-        status, _, cookie = self.request("POST", "/api/signup", {"username": name, "password": "a long enough password"})
+        status, _, cookie = self.request("POST", "/api/start", {})
         self.assertEqual(status, 200)
         return cookie
 
@@ -245,7 +263,7 @@ class ServerFlows(unittest.TestCase):
         body.update(over)
         return body
 
-    def test_requires_login(self):
+    def test_requires_a_session(self):
         for method, path in (("POST", "/api/dub/create"), ("GET", "/api/dubs"), ("POST", "/api/import-document"), ("GET", "/api/import-status?job=x")):
             self.assertEqual(self.request(method, path, {} if method == "POST" else None)[0], 401, path)
 
@@ -293,12 +311,64 @@ class ServerFlows(unittest.TestCase):
 
     def test_daily_limit_stops_spending(self):
         cookie = self.login("gina_dub")
-        self.assertEqual(self.request("POST", "/api/dub/create", self.dub_body(), cookie=cookie)[0], 200)
-        self.assertEqual(self.request("POST", "/api/dub/create", self.dub_body(), cookie=cookie)[0], 200)
+        for _ in range(2):
+            self.assertEqual(self.start_dub(cookie)[0], 200)
         before = len(self.calls["create"])
         status, out, _ = self.request("POST", "/api/dub/create", self.dub_body(), cookie=cookie)
         self.assertEqual(status, 429)
         self.assertEqual(len(self.calls["create"]), before)
+
+    def start_dub(self, cookie, raw=b"recording"):
+        status, out, _ = self.request("POST", "/api/dub/create", self.dub_body(), cookie=cookie)
+        if status != 200:
+            return status, out
+        return self.request("POST", f"/api/dub/upload?dub={out['dub']}", cookie=cookie, ctype="audio/wav", raw=raw)[:2]
+
+    def test_app_wide_dub_limit_holds_across_visitors(self):
+        os.environ["POSTMORE_DUB_TOTAL_DAILY_LIMIT"] = str(db.used("dub") + 1)
+        try:
+            self.assertEqual(self.start_dub(self.login("one"))[0], 200)
+            started = len(self.calls["start"])
+            self.assertEqual(self.start_dub(self.login("fresh cookies"))[0], 429)
+            self.assertEqual(len(self.calls["start"]), started)
+        finally:
+            os.environ.pop("POSTMORE_DUB_TOTAL_DAILY_LIMIT")
+
+    def test_long_or_unreadable_recordings_never_reach_sarvam(self):
+        fake, media.duration = media.duration, type(self).real_duration
+        try:
+            cookie, before = self.login("len"), len(self.calls["upload"])
+            self.assertEqual(self.start_dub(cookie, wav(40))[0], 422)
+            self.assertEqual(self.start_dub(cookie, os.urandom(5000))[0], 422)
+            self.assertEqual(len(self.calls["upload"]), before)
+            self.assertEqual(self.start_dub(cookie, wav(5))[0], 200)
+        finally:
+            media.duration = fake
+
+    def test_app_wide_ai_limit(self):
+        cookie = self.login("ai")
+        os.environ["POSTMORE_AI_TOTAL_DAILY_LIMIT"] = "0"
+        try:
+            status, out, _ = self.request("POST", "/api/coach", {"content": "hi"}, cookie=cookie)
+        finally:
+            os.environ.pop("POSTMORE_AI_TOTAL_DAILY_LIMIT")
+        self.assertEqual(status, 429)
+        self.assertIn("today", out["error"])
+
+    def test_returning_visitor_keeps_their_session(self):
+        cookie = self.login("back")
+        name = self.request("GET", "/api/me", cookie=cookie)[1]["user"]["username"]
+        self.assertIsNone(self.request("POST", "/api/start", {}, cookie=cookie)[2])  # no new cookie
+        self.assertEqual(self.request("GET", "/api/me", cookie=cookie)[1]["user"]["username"], name)
+
+    def test_hosted_app_accepts_its_own_hostname_only(self):
+        self.assertEqual(self.request("GET", "/api/config", extra={"Host": "demo.fly.dev"})[0], 403)
+        os.environ["FLY_APP_NAME"] = "demo"
+        try:
+            self.assertEqual(self.request("GET", "/api/config", extra={"Host": "demo.fly.dev"})[0], 200)
+            self.assertEqual(self.request("GET", "/api/config", extra={"Host": "evil.fly.dev"})[0], 403)
+        finally:
+            os.environ.pop("FLY_APP_NAME")
 
     def test_upload_rejects_non_media_and_oversize(self):
         cookie = self.login("hank_dub")

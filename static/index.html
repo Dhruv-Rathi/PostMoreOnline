@@ -12,24 +12,7 @@
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <div id="modal-root"></div>
 
-  <section id="auth-view" class="auth" hidden>
-    <div class="auth-card">
-      <h1 class="logo">Post<span>More</span>Online</h1>
-      <p class="auth-pitch">See what's trending in your field. Turn it into content in your voice, in your language. Build a habit that earns points.</p>
-      <div class="seg" role="tablist" aria-label="Account">
-        <button type="button" role="tab" id="tab-login" aria-selected="true">Log in</button>
-        <button type="button" role="tab" id="tab-signup" aria-selected="false">Sign up</button>
-      </div>
-      <form id="auth-form" novalidate>
-        <label for="auth-username">Username</label>
-        <input id="auth-username" name="username" autocomplete="username" required minlength="3" maxlength="24" pattern="[A-Za-z0-9_]+" placeholder="letters, numbers, underscores">
-        <label for="auth-password">Password</label>
-        <input id="auth-password" name="password" type="password" autocomplete="current-password" required minlength="8" maxlength="200" placeholder="at least 8 characters">
-        <p id="auth-error" class="error" role="alert"></p>
-        <button class="btn primary wide" type="submit" id="auth-submit">Log in</button>
-      </form>
-    </div>
-  </section>
+  <div id="boot" class="page"><p class="empty">Loading…</p></div>
 
   <div id="app" hidden>
     <header class="topbar">
@@ -46,7 +29,6 @@
         <div class="me">
           <span class="pill" id="pill-streak" title="Current posting streak">🔥 <b>0</b></span>
           <span class="pill points" id="pill-points" title="Total points">⭐ <b>0</b></span>
-          <button type="button" class="btn ghost small" id="logout">Log out</button>
         </div>
       </div>
     </header>

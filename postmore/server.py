@@ -12,10 +12,11 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import auth, content, db, documents, dubbing, points, sarvam, trends
+from . import auth, content, db, documents, dubbing, media, points, sarvam, trends
 from .config import (
     DUB_EXPORTS, DUB_LANGUAGES, DUB_MAX_TARGETS, DUB_PRESET_VOICES, LANGUAGES, PLATFORMS, POST_TYPES,
-    RUPEES_PER_DUB_MINUTE, STATIC_DIR, TONES, VOICES, dub_daily_limit, dub_max_bytes, load_env,
+    RUPEES_PER_DUB_MINUTE, STATIC_DIR, TONES, VOICES, ai_total_daily_limit, dub_daily_limit, dub_max_bytes,
+    dub_max_seconds, dub_total_daily_limit, load_env,
 )
 
 COOKIE = "pm_session"
@@ -132,44 +133,24 @@ def h_config(req):
             "voices": DUB_PRESET_VOICES,
             "max_targets": DUB_MAX_TARGETS,
             "max_mb": dub_max_bytes() // 1_000_000,
+            "max_seconds": dub_max_seconds(),
             "daily_limit": dub_daily_limit(),
+            "enabled": dub_total_daily_limit() > 0,
             "rupees_per_minute": RUPEES_PER_DUB_MINUTE,
         },
     }
 
 
-def _start_session(req, user_id):
+def h_start(req):
+    """Give a new visitor their own private session. Returning visitors keep the one they have."""
     with db.db() as conn:
-        token = auth.create_session(conn, user_id)
-    req.handler.cookie = f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={auth.SESSION_SECONDS}"
-
-
-def h_signup(req):
-    LIMITER.check(f"signup:{req.handler.client_address[0]}", 10, 3600)
-    try:
-        with db.db() as conn:
-            user_id = auth.create_user(conn, req.text("username", 24, required=True), req.text("password", 200, required=True))
-    except ValueError as error:
-        raise ApiError(str(error)) from None
-    _start_session(req, user_id)
-    return {"ok": True}
-
-
-def h_login(req):
-    username = req.text("username", 24, required=True)
-    LIMITER.check(f"login:{req.handler.client_address[0]}:{username.lower()}", 8, 300)
+        if auth.session_user(conn, req.handler.session_token()):
+            return {"ok": True}
+    LIMITER.check(f"start:{req.handler.client_ip()}", 200, 3600)
     with db.db() as conn:
-        user_id = auth.verify_login(conn, username, req.text("password", 200, required=True))
-    if user_id is None:
-        raise ApiError("Incorrect username or password", 401)
-    _start_session(req, user_id)
-    return {"ok": True}
-
-
-def h_logout(req):
-    with db.db() as conn:
-        auth.delete_session(conn, req.handler.session_token())
-    req.handler.cookie = f"{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+        token = auth.create_session(conn, auth.create_guest(conn))
+    secure = "; Secure" if req.handler.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
+    req.handler.cookie = f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={auth.SESSION_SECONDS}{secure}"
     return {"ok": True}
 
 
@@ -416,17 +397,25 @@ def _owned_dub(conn, user_id, req_query):
     return row
 
 
+def _check_dub_allowance(user_id: int) -> None:
+    if dub_total_daily_limit() <= 0:
+        raise ApiError("Dubbing is turned off on this demo", 429)
+    if db.used("dub") >= dub_total_daily_limit():
+        raise ApiError("This demo has used all its dubbing for today. Please come back tomorrow.", 429)
+    with db.db() as conn:
+        recent = conn.execute(
+            "SELECT COUNT(*) FROM dubs WHERE user_id = ? AND started = 1 AND created_at > datetime('now', '-1 day')", (user_id,)
+        ).fetchone()[0]
+    if recent >= dub_daily_limit():
+        raise ApiError(f"Daily dubbing limit reached ({dub_daily_limit()} jobs per 24 hours)", 429)
+
+
 def h_dub_create(req):
     try:
         request = dubbing.validate(req.body)
     except ValueError as error:
         raise ApiError(str(error)) from None
-    with db.db() as conn:
-        recent = conn.execute(
-            "SELECT COUNT(*) FROM dubs WHERE user_id = ? AND created_at > datetime('now', '-1 day')", (req.user["id"],)
-        ).fetchone()[0]
-    if recent >= dub_daily_limit():
-        raise ApiError(f"Daily dubbing limit reached ({dub_daily_limit()} jobs per 24 hours)", 429)
+    _check_dub_allowance(req.user["id"])
     job_id, upload_url = sarvam.dub_create(**dubbing.api_options(request))
     with db.db() as conn:
         dub_id = conn.execute(
@@ -438,13 +427,14 @@ def h_dub_create(req):
 
 
 def h_dub_upload(req):
-    """Stream the recording to disk, send it to Sarvam's storage, then start the job."""
+    """Stream the recording to disk, check its length, send it to Sarvam's storage, then start the job."""
     with db.db() as conn:
         row = _owned_dub(conn, req.user["id"], req.query)
     if row["started"] or not row["upload_url"]:
         raise ApiError("This job already has its recording")
+    _check_dub_allowance(req.user["id"])
     length = int(req.handler.headers.get("Content-Length") or 0)
-    with tempfile.TemporaryFile() as spool:  # a long video never sits in memory, and the file is deleted afterwards
+    with tempfile.NamedTemporaryFile() as spool:  # a long video never sits in memory, and the file is deleted afterwards
         remaining = length
         while remaining > 0:
             chunk = req.handler.rfile.read(min(1 << 20, remaining))
@@ -452,8 +442,17 @@ def h_dub_upload(req):
                 raise ApiError("The upload was interrupted; please try again")
             spool.write(chunk)
             remaining -= len(chunk)
-        spool.seek(0)
-        sarvam.dub_upload(row["upload_url"], spool, req.handler.headers.get("Content-Type"))
+        spool.flush()
+        seconds = media.duration(spool.name, dub_max_seconds())
+        if seconds is None:
+            raise ApiError("We couldn't read that file as a recording with sound", 422)
+        if seconds > dub_max_seconds() + 1:  # allow for rounding in the file's own length
+            raise ApiError(f"That recording is longer than the {dub_max_seconds()}-second limit", 422)
+        with open(spool.name, "rb") as recording:
+            sarvam.dub_upload(row["upload_url"], recording, req.handler.headers.get("Content-Type"))
+    # Starting the job is what costs money, so the app-wide allowance is taken right before it.
+    if not db.take("dub", dub_total_daily_limit()):
+        raise ApiError("This demo has used all its dubbing for today. Please come back tomorrow.", 429)
     sarvam.dub_start(row["job_id"])
     with db.db() as conn:
         conn.execute("UPDATE dubs SET started = 1, upload_url = '' WHERE id = ?", (row["id"],))
@@ -491,12 +490,10 @@ def h_dubs(req):
     ]}
 
 
-# method, path -> (handler, needs_login, body_kind, rate bucket)
+# method, path -> (handler, needs_session, body_kind, rate bucket)
 ROUTES = {
     ("GET", "/api/config"): (h_config, False, None, None),
-    ("POST", "/api/signup"): (h_signup, False, "json", None),
-    ("POST", "/api/login"): (h_login, False, "json", None),
-    ("POST", "/api/logout"): (h_logout, True, "json", None),
+    ("POST", "/api/start"): (h_start, False, "json", None),
     ("GET", "/api/me"): (h_me, True, None, None),
     ("POST", "/api/profile"): (h_profile, True, "json", None),
     ("GET", "/api/radar"): (h_radar, True, None, "heavy"),
@@ -509,7 +506,7 @@ ROUTES = {
     ("POST", "/api/speak"): (h_speak, True, "json", "ai"),
     ("POST", "/api/transcribe"): (h_transcribe, True, "audio", "ai"),
     ("POST", "/api/import-document"): (h_import_document, True, "doc", "ai"),
-    ("GET", "/api/import-status"): (h_import_status, True, None, "ai"),
+    ("GET", "/api/import-status"): (h_import_status, True, None, None),
     ("POST", "/api/dub/create"): (h_dub_create, True, "json", "ai"),
     ("POST", "/api/dub/upload"): (h_dub_upload, True, "media", None),
     ("GET", "/api/dub/status"): (h_dub_status, True, None, None),
@@ -526,16 +523,26 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "PostMoreOnline"
     sys_version = ""
     cookie: str | None = None
+    timeout = 60  # drop connections that go silent
 
     # -- plumbing --
     def session_token(self):
         jar = SimpleCookie(self.headers.get("Cookie", ""))
         return jar[COOKIE].value if COOKIE in jar else None
 
+    def client_ip(self) -> str:
+        """The visitor's address. The proxy header is only trusted where Fly's proxy sets it."""
+        forwarded = self.headers.get("Fly-Client-IP") if os.getenv("FLY_APP_NAME") else None
+        return forwarded or self.client_address[0]
+
     def allowed_host(self) -> bool:
         host = (self.headers.get("Host") or "").lower()
         port = self.server.server_address[1]
         extra = {h.strip().lower() for h in os.getenv("POSTMORE_ALLOWED_HOSTS", "").split(",") if h.strip()}
+        if os.getenv("FLY_APP_NAME"):  # set by Fly on every machine
+            extra.add(f"{os.environ['FLY_APP_NAME']}.fly.dev")
+        if os.getenv("RENDER_EXTERNAL_HOSTNAME"):  # set by Render
+            extra.add(os.environ["RENDER_EXTERNAL_HOSTNAME"])
         return host in {f"127.0.0.1:{port}", f"localhost:{port}"} | extra
 
     def finish_response(self, status, body: bytes, content_type: str, extra=None):
@@ -584,17 +591,20 @@ class Handler(BaseHTTPRequestHandler):
         if not route:
             self.send_json(404, {"error": "Not found"})
             return
-        handler, needs_login, body_kind, bucket = route
+        handler, needs_session, body_kind, bucket = route
         try:
             user = None
-            if needs_login:
+            if needs_session:
                 with db.db() as conn:
                     user = auth.session_user(conn, self.session_token())
                 if not user:
-                    raise ApiError("Please log in", 401)
+                    raise ApiError("Your session has ended. Reload the page to continue.", 401)
             if bucket:
                 limit, window = LIMITS[bucket]
                 LIMITER.check(f"{bucket}:{user['id']}", limit, window)
+                LIMITER.check(f"ip:{self.client_ip()}", 600, 3600)
+                if not db.take("ai", ai_total_daily_limit()):
+                    raise ApiError("This demo has reached its AI limit for today. Please come back tomorrow.", 429)
             body, raw = {}, b""
             if body_kind:
                 length = int(self.headers.get("Content-Length") or 0)
@@ -645,7 +655,7 @@ def main() -> None:
     port = int(os.getenv("PORT", "8000"))
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
-    print(f"PostMoreOnline running at http://127.0.0.1:{port}")
+    print(f"PostMoreOnline running at http://{host}:{port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

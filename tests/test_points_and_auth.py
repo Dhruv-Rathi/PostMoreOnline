@@ -76,7 +76,7 @@ class DatabaseBacked(unittest.TestCase):
         os.environ["POSTMORE_DB"] = str(Path(self.dir.name) / "test.db")
         db.init()
         with db.db() as conn:
-            self.user = auth.create_user(conn, "creator_one", "correct horse battery")
+            self.user = auth.create_guest(conn)
 
     def tearDown(self):
         os.environ.pop("POSTMORE_DB", None)
@@ -130,7 +130,7 @@ class DatabaseBacked(unittest.TestCase):
 
     def test_cannot_log_someone_elses_draft(self):
         with db.db() as conn:
-            other = auth.create_user(conn, "someone_else", "another long password")
+            other = auth.create_guest(conn)
             draft = conn.execute(
                 "INSERT INTO drafts (user_id, idea, post_type, platform, tone, language, content) "
                 "VALUES (?, 'i', 'Story', 'X', 'Casual', 'en-IN', 'c')", (other,)
@@ -141,13 +141,14 @@ class DatabaseBacked(unittest.TestCase):
     def test_leaderboard_orders_by_points(self):
         when = datetime.now(timezone.utc)
         with db.db() as conn:
-            other = auth.create_user(conn, "rival_two", "yet another password")
+            other = auth.create_guest(conn)
         self.log(when)
         self.log(when)
         with db.db() as conn:
             points.log_post(conn, other, platform="X", url="", draft_id=None, tz_offset=0, now=when)
             board = points.leaderboard(conn, self.user, "all")
-        self.assertEqual([row["username"] for row in board], ["creator_one", "rival_two"])
+            names = {r["id"]: r["username"] for r in conn.execute("SELECT id, username FROM users")}
+        self.assertEqual([row["username"] for row in board], [names[self.user], names[other]])
         self.assertTrue(board[0]["you"])
 
 
@@ -161,32 +162,27 @@ class Auth(unittest.TestCase):
         os.environ.pop("POSTMORE_DB", None)
         self.dir.cleanup()
 
-    def test_signup_login_session_logout(self):
+    def test_guest_session_round_trip(self):
         with db.db() as conn:
-            user_id = auth.create_user(conn, "Alice_1", "a long enough password")
-            self.assertEqual(auth.verify_login(conn, "alice_1", "a long enough password"), user_id)  # case-insensitive
-            self.assertIsNone(auth.verify_login(conn, "alice_1", "wrong password!!"))
-            self.assertIsNone(auth.verify_login(conn, "nobody", "a long enough password"))
+            user_id = auth.create_guest(conn)
             token = auth.create_session(conn, user_id)
-            self.assertEqual(auth.session_user(conn, token)["username"], "Alice_1")
-            auth.delete_session(conn, token)
-            self.assertIsNone(auth.session_user(conn, token))
+            self.assertEqual(auth.session_user(conn, token)["id"], user_id)
+            self.assertIsNone(auth.session_user(conn, "forged"))
+            self.assertIsNone(auth.session_user(conn, None))
+            stored = conn.execute("SELECT token_hash FROM sessions").fetchone()[0]
+        self.assertNotEqual(stored, token)  # a leaked database does not leak live sessions
 
-    def test_validation_and_duplicates(self):
+    def test_guests_are_separate_people_with_random_handles(self):
         with db.db() as conn:
-            with self.assertRaises(ValueError):
-                auth.create_user(conn, "a", "a long enough password")
-            with self.assertRaises(ValueError):
-                auth.create_user(conn, "valid_name", "short")
-            auth.create_user(conn, "valid_name", "a long enough password")
-            with self.assertRaises(ValueError):
-                auth.create_user(conn, "VALID_NAME", "a long enough password")
+            first, second = auth.create_guest(conn), auth.create_guest(conn)
+            names = [r[0] for r in conn.execute("SELECT username FROM users")]
+        self.assertNotEqual(first, second)
+        self.assertEqual(len(set(names)), 2)
 
-    def test_password_not_stored_in_plain_text(self):
-        with db.db() as conn:
-            auth.create_user(conn, "bob_builder", "super secret passphrase")
-            row = conn.execute("SELECT pw_hash, salt FROM users").fetchone()
-        self.assertNotIn("super secret", row["pw_hash"] + row["salt"])
+    def test_app_wide_allowance_runs_out(self):
+        self.assertEqual([db.take("dub", 2) for _ in range(3)], [True, True, False])
+        self.assertEqual(db.used("dub"), 2)
+        self.assertFalse(db.take("other", 0))  # 0 switches a feature off
 
 
 if __name__ == "__main__":

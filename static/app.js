@@ -49,10 +49,6 @@ async function api(path, { method = "GET", body, raw, type } = {}) {
   }
   let data = {};
   try { data = await response.json(); } catch { /* non-JSON error body */ }
-  if (response.status === 401 && !path.startsWith("/api/login") && !path.startsWith("/api/signup")) {
-    showAuth();
-    throw new Error("Please log in");
-  }
   if (!response.ok) throw new Error(data.error || "Something went wrong");
   return data;
 }
@@ -102,53 +98,6 @@ function needProfile() {
     h("a", { class: "btn primary", href: "#profile" }, "Set up your profile"));
 }
 
-/* ---------- auth ---------- */
-let authMode = "login";
-
-function showAuth() {
-  $("#app").hidden = true;
-  $("#auth-view").hidden = false;
-}
-
-function setAuthMode(mode) {
-  authMode = mode;
-  $("#tab-login").setAttribute("aria-selected", String(mode === "login"));
-  $("#tab-signup").setAttribute("aria-selected", String(mode === "signup"));
-  $("#auth-submit").textContent = mode === "login" ? "Log in" : "Create account";
-  $("#auth-password").autocomplete = mode === "login" ? "current-password" : "new-password";
-  $("#auth-error").textContent = "";
-}
-
-$("#tab-login").addEventListener("click", () => setAuthMode("login"));
-$("#tab-signup").addEventListener("click", () => setAuthMode("signup"));
-$("#auth-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const error = $("#auth-error");
-  error.textContent = "";
-  if (!form.reportValidity()) return;
-  try {
-    await busy($("#auth-submit"), "One moment…", () => api(`/api/${authMode}`, {
-      method: "POST",
-      body: { username: form.username.value.trim(), password: form.password.value },
-    }));
-    form.password.value = "";
-    await boot();
-  } catch (err) {
-    error.textContent = err.message;
-  }
-});
-
-$("#logout").addEventListener("click", async () => {
-  try { await api("/api/logout", { method: "POST", body: {} }); } catch { /* already logged out */ }
-  Object.assign(state, { me: null, radar: null, insights: null, concepts: null, ctx: null, draft: null, coach: null, progress: null });
-  for (const view of document.querySelectorAll("main section")) view.replaceChildren();
-  createBuilt = false;
-  dubBuilt = false;
-  stopDubPolling();
-  showAuth();
-});
-
 /* ---------- shell ---------- */
 function updateHeader() {
   const stats = state.me.stats;
@@ -187,13 +136,14 @@ function go(view) {
 
 async function boot() {
   try {
-    if (!state.config) state.config = await api("/api/config");
+    await api("/api/start", { method: "POST", body: {} }); // a private session for this browser, no account needed
+    state.config = await api("/api/config");
     await refreshMe();
   } catch (err) {
-    if (err.message !== "Please log in") $("#auth-error").textContent = err.message;
+    $("#boot").replaceChildren(errorCard(err.message, boot));
     return;
   }
-  $("#auth-view").hidden = true;
+  $("#boot").hidden = true;
   $("#app").hidden = false;
   route();
 }
@@ -853,6 +803,7 @@ function guessMime(file) {
 
 function renderDub() {
   const root = $("#view-dub");
+  if (!state.config.dub.enabled) return root.replaceChildren(h("div", { class: "card empty" }, h("h3", {}, "Dubbing is turned off on this demo")));
   if (!dubBuilt) buildDub(root);
   loadDubs();
   if (dv.current) watchDub(dv.current.dub, dv.current.name); // resume a job that was still running
@@ -904,7 +855,7 @@ function buildDub(root) {
           h("li", {}, "Pick your recording, the languages, and what you want back."),
           h("li", {}, "We upload it to Sarvam; dubbing takes a few minutes."),
           h("li", {}, "Download each language, post it, then log it here. Posting in a second language earns the Polyglot badge."))),
-        h("p", { class: "muted small-text" }, `Dubbing is billed by Sarvam at about ₹${cfg.rupees_per_minute} per minute of your recording, per language. Limits here: ${cfg.max_mb} MB per file and ${cfg.daily_limit} jobs per 24 hours.`))),
+        h("p", { class: "muted small-text" }, `Dubbing is billed by Sarvam at about ₹${cfg.rupees_per_minute} per minute of your recording, per language. Limits here: ${cfg.max_seconds} seconds and ${cfg.max_mb} MB per recording, and ${cfg.daily_limit} jobs per 24 hours.`))),
     h("div", { class: "card" }, h("h3", {}, "Recent dubs"), dv.recent));
   dubBuilt = true;
 }
@@ -949,6 +900,11 @@ function updateEstimate() {
   const languages = selected(dv.targets).length;
   dv.estimate.className = "estimate";
   if (!dv.duration) { dv.estimate.textContent = "Choose a file to see the estimated cost."; return; }
+  if (dv.duration > state.config.dub.max_seconds + 1) {
+    dv.estimate.className = "estimate over";
+    dv.estimate.textContent = `This recording is too long. The limit is ${state.config.dub.max_seconds} seconds.`;
+    return;
+  }
   const rupees = Math.ceil(dv.duration) / 60 * state.config.dub.rupees_per_minute * languages;
   dv.estimate.textContent = `Estimated cost: about ₹${rupees.toFixed(2)} (${Math.ceil(dv.duration)} s × ${languages} language${languages === 1 ? "" : "s"}, at ₹${state.config.dub.rupees_per_minute}/min).`;
 }
@@ -961,6 +917,7 @@ async function onDubSubmit(event) {
   const file = dv.file.files[0];
   if (!file) { dv.error.textContent = "Choose a recording first."; return; }
   if (file.size > state.config.dub.max_mb * 1e6) { dv.error.textContent = `That file is over the ${state.config.dub.max_mb} MB limit.`; return; }
+  if (dv.duration > state.config.dub.max_seconds + 1) { dv.error.textContent = `Choose a recording of ${state.config.dub.max_seconds} seconds or less.`; return; }
   const targets = selected(dv.targets), exports = selected(dv.exports);
   if (!targets.length) { dv.error.textContent = "Choose at least one language."; return; }
   if (!exports.length) { dv.error.textContent = "Choose at least one output."; return; }
@@ -985,6 +942,7 @@ async function onDubSubmit(event) {
     watchDub(dub, file.name);
     loadDubs();
   } catch (err) {
+    if (err.rejected) pendingUpload = null; // the server refused this file, so sending it again won't help
     dv.error.textContent = err.message + (pendingUpload ? " Click Start dubbing to retry the upload (this won't create another job)." : "");
   } finally {
     dv.go.disabled = false;
@@ -1005,9 +963,8 @@ function uploadMedia(dub, file) {
     xhr.onload = () => {
       let data = {};
       try { data = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
-      if (xhr.status === 401) { showAuth(); reject(new Error("Please log in")); }
-      else if (xhr.status >= 200 && xhr.status < 300) resolve(data);
-      else reject(new Error(data.error || "Upload failed"));
+      if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+      else reject(Object.assign(new Error(data.error || "Upload failed"), { rejected: xhr.status >= 400 && xhr.status < 500 }));
     };
     xhr.send(file);
   });
@@ -1085,5 +1042,4 @@ async function loadDubs() {
   } catch { /* optional */ }
 }
 
-setAuthMode("login");
 boot();

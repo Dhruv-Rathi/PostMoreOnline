@@ -1,0 +1,498 @@
+"""HTTP server: JSON API under /api plus static files. Standard library only."""
+
+import hashlib
+import json
+import mimetypes
+import os
+import threading
+import time
+from collections import defaultdict, deque
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+from . import auth, content, db, points, sarvam, trends
+from .config import LANGUAGES, PLATFORMS, POST_TYPES, STATIC_DIR, TONES, VOICES, load_env
+
+COOKIE = "pm_session"
+MAX_JSON = 64_000
+MAX_AUDIO = 5_000_000
+SOURCES = {"manual", "trend", "starter"}
+AUDIO_CODECS = {"webm": "webm", "ogg": "ogg", "wav": "wav", "mpeg": "mp3", "mp3": "mp3", "mp4": "mp4", "aac": "aac"}
+
+CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+    "media-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+)
+
+
+class ApiError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+class RateLimiter:
+    def __init__(self):
+        self.hits: dict[str, deque] = defaultdict(deque)
+        self.lock = threading.Lock()
+
+    def check(self, key: str, limit: int, window: int) -> None:
+        now = time.time()
+        with self.lock:
+            hits = self.hits[key]
+            while hits and hits[0] <= now - window:
+                hits.popleft()
+            if len(hits) >= limit:
+                raise ApiError("Too many requests; please wait a moment", 429)
+            hits.append(now)
+            if len(self.hits) > 5000:
+                self.hits.clear()
+
+
+LIMITER = RateLimiter()
+# Per-user memory of the last starter concepts, so a "start a trend" bonus needs a real concept.
+LAST_CONCEPTS: dict[int, set[str]] = {}
+
+
+class Request:
+    def __init__(self, handler, user, query, body, raw):
+        self.handler, self.user, self.query, self.body, self.raw = handler, user, query, body, raw
+
+    def text(self, key: str, limit: int, *, required: bool = False, default: str = "") -> str:
+        value = self.body.get(key, default)
+        value = value.strip() if isinstance(value, str) else default
+        if required and not value:
+            raise ApiError(f"{key.replace('_', ' ').capitalize()} is required")
+        if len(value) > limit:
+            raise ApiError(f"{key.replace('_', ' ').capitalize()} is too long (max {limit} characters)")
+        return value
+
+    def choice(self, key: str, options, default: str) -> str:
+        value = self.body.get(key, default)
+        if value not in options:
+            raise ApiError(f"Invalid {key.replace('_', ' ')}")
+        return value
+
+    @property
+    def tz(self) -> int:
+        source = self.body.get("tz_offset", self.query.get("tz"))
+        return points.clamp_offset(source)
+
+
+def profile_dict(row) -> dict:
+    return {k: row[k] for k in ("name", "field", "interests", "expertise", "audience", "goal", "voice", "language")}
+
+
+def load_profile(user_id: int) -> dict:
+    with db.db() as conn:
+        return profile_dict(conn.execute("SELECT * FROM profiles WHERE user_id = ?", (user_id,)).fetchone())
+
+
+def require_profile(user_id: int) -> dict:
+    profile = load_profile(user_id)
+    if not profile["field"]:
+        raise ApiError("Set your field in Profile first so we know what to look for", 409)
+    return profile
+
+
+def radar_for(user_id: int, refresh: bool = False) -> dict:
+    profile = require_profile(user_id)
+    if refresh:
+        interests = trends.interests_for(profile)
+        key = "radar:" + hashlib.sha1("|".join(interests).lower().encode()).hexdigest()
+        with trends._cache_lock:
+            trends._cache.pop(key, None)
+    try:
+        return trends.build_radar(profile)
+    except sarvam.SarvamError:
+        raise
+    except Exception as error:
+        raise ApiError("Could not load trends right now", 502) from error
+
+
+# --- handlers ---------------------------------------------------------------------------
+
+
+def h_config(req):
+    return {
+        "languages": LANGUAGES,
+        "platforms": list(PLATFORMS),
+        "post_types": POST_TYPES,
+        "tones": TONES,
+        "voices": VOICES,
+        "speech": sorted(code for code in LANGUAGES if code != "hi-Latn"),
+    }
+
+
+def _start_session(req, user_id):
+    with db.db() as conn:
+        token = auth.create_session(conn, user_id)
+    req.handler.cookie = f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={auth.SESSION_SECONDS}"
+
+
+def h_signup(req):
+    LIMITER.check(f"signup:{req.handler.client_address[0]}", 10, 3600)
+    try:
+        with db.db() as conn:
+            user_id = auth.create_user(conn, req.text("username", 24, required=True), req.text("password", 200, required=True))
+    except ValueError as error:
+        raise ApiError(str(error)) from None
+    _start_session(req, user_id)
+    return {"ok": True}
+
+
+def h_login(req):
+    username = req.text("username", 24, required=True)
+    LIMITER.check(f"login:{req.handler.client_address[0]}:{username.lower()}", 8, 300)
+    with db.db() as conn:
+        user_id = auth.verify_login(conn, username, req.text("password", 200, required=True))
+    if user_id is None:
+        raise ApiError("Incorrect username or password", 401)
+    _start_session(req, user_id)
+    return {"ok": True}
+
+
+def h_logout(req):
+    with db.db() as conn:
+        auth.delete_session(conn, req.handler.session_token())
+    req.handler.cookie = f"{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+    return {"ok": True}
+
+
+def h_me(req):
+    with db.db() as conn:
+        summary = points.progress(conn, req.user["id"], req.tz)
+    return {
+        "user": {"username": req.user["username"]},
+        "profile": load_profile(req.user["id"]),
+        "stats": {k: summary[k] for k in ("total_points", "level", "streak", "best_streak", "posted_today", "posts")},
+    }
+
+
+def h_profile(req):
+    values = {
+        "name": req.text("name", 60),
+        "field": req.text("field", 80),
+        "interests": req.text("interests", 200),
+        "expertise": req.text("expertise", 200),
+        "audience": req.text("audience", 120),
+        "goal": req.text("goal", 200),
+        "voice": req.choice("voice", VOICES, VOICES[0]),
+        "language": req.choice("language", LANGUAGES, "en-IN"),
+    }
+    with db.db() as conn:
+        conn.execute(
+            "UPDATE profiles SET name=:name, field=:field, interests=:interests, expertise=:expertise, "
+            "audience=:audience, goal=:goal, voice=:voice, language=:language WHERE user_id=:uid",
+            {**values, "uid": req.user["id"]},
+        )
+    return {"profile": values}
+
+
+def h_radar(req):
+    return radar_for(req.user["id"], refresh=req.query.get("refresh") == "1")
+
+
+def h_insights(req):
+    profile = require_profile(req.user["id"])
+    radar = radar_for(req.user["id"])
+    if not radar["items"]:
+        raise ApiError("No trends found yet for your interests", 404)
+    key = f"insights:{req.user['id']}:{hashlib.sha1(json.dumps(profile, sort_keys=True).encode()).hexdigest()[:10]}:" + ",".join(
+        i["id"] for i in radar["items"][:14]
+    )
+    return trends._cached(key, lambda: content.insights(profile, radar["items"]))
+
+
+def h_start_trend(req):
+    profile = require_profile(req.user["id"])
+    radar = radar_for(req.user["id"])
+    concepts = content.start_trends(profile, radar["items"])
+    LAST_CONCEPTS[req.user["id"]] = {concept["name"] for concept in concepts}
+    return {"concepts": concepts}
+
+
+def h_generate(req):
+    user_id = req.user["id"]
+    profile = require_profile(user_id)
+    idea = req.text("idea", 3000, required=True)
+    post_type = req.choice("post_type", POST_TYPES, "Story")
+    platform = req.choice("platform", PLATFORMS, "LinkedIn")
+    tone = req.choice("tone", TONES, "Engaging")
+    language = req.choice("language", LANGUAGES, "en-IN")
+    source = req.choice("source", SOURCES, "manual")
+    source_ref = req.text("source_ref", 200)
+    context = ""
+    if source == "trend":
+        match = next((i for i in radar_for(user_id)["items"] if i["id"] == source_ref), None)
+        if match is None:
+            source, source_ref = "manual", ""  # not a real Radar item: no trend bonus
+        else:
+            context = f"{match['title']} (via {match['source']})"
+    elif source == "starter" and source_ref not in LAST_CONCEPTS.get(user_id, set()):
+        source, source_ref = "manual", ""
+    english, fact_check = content.generate_checked(profile, idea, post_type, platform, tone, context)
+    text = sarvam.translate(english, language) if language != "en-IN" else english
+    with db.db() as conn:
+        draft_id = conn.execute(
+            "INSERT INTO drafts (user_id, idea, post_type, platform, tone, language, content, source, source_ref) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_id, idea, post_type, platform, tone, language, text, source, source_ref),
+        ).lastrowid
+    return {"draft_id": draft_id, "content": text, "language": language, "platform": platform, "source": source, "fact_check": fact_check}
+
+
+def _owned_draft(conn, user_id, draft_id):
+    if draft_id is None:
+        return None
+    row = conn.execute("SELECT * FROM drafts WHERE id = ? AND user_id = ?", (draft_id, user_id)).fetchone()
+    if not row:
+        raise ApiError("Draft not found", 404)
+    return row
+
+
+def _draft_id(req):
+    value = req.body.get("draft_id")
+    if value is None:
+        return None
+    if not isinstance(value, int):
+        raise ApiError("Invalid draft id")
+    return value
+
+
+def h_coach(req):
+    text = req.text("content", 4000, required=True)
+    draft_id = _draft_id(req)
+    result = content.coach(text)
+    with db.db() as conn:
+        if _owned_draft(conn, req.user["id"], draft_id):
+            conn.execute(
+                "UPDATE drafts SET content = ?, quality = ?, coach_json = ? WHERE id = ?",
+                (text, result["quality"], json.dumps(result), draft_id),
+            )
+    return result
+
+
+def h_improve(req):
+    text = req.text("content", 4000, required=True)
+    platform = req.choice("platform", PLATFORMS, "LinkedIn")
+    failing = [x for x in req.body.get("failing", []) if isinstance(x, str)][:6]
+    draft_id = _draft_id(req)
+    revised = content.improve(text, platform, failing)
+    with db.db() as conn:
+        if _owned_draft(conn, req.user["id"], draft_id):
+            conn.execute("UPDATE drafts SET content = ?, quality = NULL WHERE id = ?", (revised, draft_id))
+    return {"content": revised}
+
+
+def h_translate(req):
+    text = req.text("text", 4000, required=True)
+    target = req.choice("target", LANGUAGES, "hi-IN")
+    draft_id = _draft_id(req)
+    try:
+        detected = sarvam.identify_language(text)["language"]
+    except sarvam.SarvamError:
+        detected = None
+    source = detected if detected in LANGUAGES and detected != "hi-Latn" else "en-IN"
+    translated = sarvam.translate(text, target, source=source)
+    with db.db() as conn:
+        if _owned_draft(conn, req.user["id"], draft_id):
+            conn.execute("UPDATE drafts SET content = ?, language = ? WHERE id = ?", (translated, target, draft_id))
+    return {"translated": translated, "source_language": source, "language": target}
+
+
+def h_speak(req):
+    return {"audio": sarvam.speak(req.text("text", 2500, required=True), req.choice("language", LANGUAGES, "en-IN"))}
+
+
+def h_transcribe(req):
+    if not req.raw:
+        raise ApiError("Audio is required")
+    kind = req.handler.headers.get("Content-Type", "").lower()
+    codec = next((value for key, value in AUDIO_CODECS.items() if key in kind), "webm")
+    mode = req.query.get("mode", "transcribe")
+    if mode not in {"transcribe", "translate", "codemix"}:
+        raise ApiError("Invalid transcription mode")
+    return sarvam.transcribe(req.raw, codec, mode)
+
+
+def h_log_post(req):
+    platform = req.choice("platform", PLATFORMS, "LinkedIn")
+    try:
+        with db.db() as conn:
+            return points.log_post(
+                conn, req.user["id"], platform=platform, url=req.text("url", 500),
+                draft_id=_draft_id(req), tz_offset=req.tz,
+            )
+    except ValueError as error:
+        raise ApiError(str(error)) from None
+
+
+def h_progress(req):
+    with db.db() as conn:
+        return points.progress(conn, req.user["id"], req.tz)
+
+
+def h_leaderboard(req):
+    period = req.query.get("period", "week")
+    with db.db() as conn:
+        return {"period": period, "rows": points.leaderboard(conn, req.user["id"], "week" if period == "week" else "all")}
+
+
+def h_drafts(req):
+    with db.db() as conn:
+        rows = conn.execute(
+            "SELECT id, created_at, platform, language, content, quality, logged FROM drafts "
+            "WHERE user_id = ? ORDER BY id DESC LIMIT 20", (req.user["id"],)
+        ).fetchall()
+    return {"drafts": [dict(r) for r in rows]}
+
+
+# method, path -> (handler, needs_login, body_kind, rate bucket)
+ROUTES = {
+    ("GET", "/api/config"): (h_config, False, None, None),
+    ("POST", "/api/signup"): (h_signup, False, "json", None),
+    ("POST", "/api/login"): (h_login, False, "json", None),
+    ("POST", "/api/logout"): (h_logout, True, "json", None),
+    ("GET", "/api/me"): (h_me, True, None, None),
+    ("POST", "/api/profile"): (h_profile, True, "json", None),
+    ("GET", "/api/radar"): (h_radar, True, None, "heavy"),
+    ("POST", "/api/insights"): (h_insights, True, "json", "heavy"),
+    ("POST", "/api/start-trend"): (h_start_trend, True, "json", "heavy"),
+    ("POST", "/api/generate"): (h_generate, True, "json", "ai"),
+    ("POST", "/api/coach"): (h_coach, True, "json", "ai"),
+    ("POST", "/api/improve"): (h_improve, True, "json", "ai"),
+    ("POST", "/api/translate"): (h_translate, True, "json", "ai"),
+    ("POST", "/api/speak"): (h_speak, True, "json", "ai"),
+    ("POST", "/api/transcribe"): (h_transcribe, True, "audio", "ai"),
+    ("POST", "/api/log-post"): (h_log_post, True, "json", None),
+    ("GET", "/api/progress"): (h_progress, True, None, None),
+    ("GET", "/api/leaderboard"): (h_leaderboard, True, None, None),
+    ("GET", "/api/drafts"): (h_drafts, True, None, None),
+}
+LIMITS = {"ai": (40, 60), "heavy": (12, 60)}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "PostMoreOnline"
+    sys_version = ""
+    cookie: str | None = None
+
+    # -- plumbing --
+    def session_token(self):
+        jar = SimpleCookie(self.headers.get("Cookie", ""))
+        return jar[COOKIE].value if COOKIE in jar else None
+
+    def allowed_host(self) -> bool:
+        host = (self.headers.get("Host") or "").lower()
+        port = self.server.server_address[1]
+        extra = {h.strip().lower() for h in os.getenv("POSTMORE_ALLOWED_HOSTS", "").split(",") if h.strip()}
+        return host in {f"127.0.0.1:{port}", f"localhost:{port}"} | extra
+
+    def finish_response(self, status, body: bytes, content_type: str, extra=None):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        if self.cookie:
+            self.send_header("Set-Cookie", self.cookie)
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_json(self, status: int, payload) -> None:
+        self.finish_response(status, json.dumps(payload).encode(), "application/json")
+
+    def serve_static(self, path: str) -> None:
+        relative = "index.html" if path in ("/", "/index.html") else path.removeprefix("/static/").lstrip("/")
+        target = (STATIC_DIR / relative).resolve()
+        if STATIC_DIR.resolve() not in target.parents or not target.is_file():
+            self.send_json(404, {"error": "Not found"})
+            return
+        kind = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        if kind.startswith("text/") or kind == "application/javascript":
+            kind += "; charset=utf-8"
+        self.finish_response(200, target.read_bytes(), kind)
+
+    # -- dispatch --
+    def dispatch(self, method: str) -> None:
+        if not self.allowed_host():
+            self.send_json(403, {"error": "Unexpected Host header"})
+            return
+        url = urlparse(self.path)
+        query = {k: v[0] for k, v in parse_qs(url.query).items()}
+        if method == "GET" and not url.path.startswith("/api/"):
+            if url.path == "/" or url.path.startswith("/static/"):
+                self.serve_static(url.path)
+            else:
+                self.send_json(404, {"error": "Not found"})
+            return
+        route = ROUTES.get((method, url.path))
+        if not route:
+            self.send_json(404, {"error": "Not found"})
+            return
+        handler, needs_login, body_kind, bucket = route
+        try:
+            user = None
+            if needs_login:
+                with db.db() as conn:
+                    user = auth.session_user(conn, self.session_token())
+                if not user:
+                    raise ApiError("Please log in", 401)
+            if bucket:
+                limit, window = LIMITS[bucket]
+                LIMITER.check(f"{bucket}:{user['id']}", limit, window)
+            body, raw = {}, b""
+            if body_kind:
+                length = int(self.headers.get("Content-Length") or 0)
+                cap = MAX_AUDIO if body_kind == "audio" else MAX_JSON
+                if length > cap:
+                    raise ApiError("Request is too large", 413)
+                raw = self.rfile.read(length)
+                if body_kind == "json":
+                    if "application/json" not in self.headers.get("Content-Type", ""):
+                        raise ApiError("Expected JSON", 415)
+                    try:
+                        body = json.loads(raw or b"{}")
+                    except json.JSONDecodeError:
+                        raise ApiError("Invalid JSON") from None
+                    if not isinstance(body, dict):
+                        raise ApiError("Invalid JSON")
+                elif not self.headers.get("Content-Type", "").lower().startswith("audio/"):
+                    raise ApiError("Expected audio", 415)
+            self.send_json(200, handler(Request(self, user, query, body, raw)))
+        except ApiError as error:
+            self.send_json(error.status, {"error": str(error)})
+        except sarvam.SarvamError as error:
+            self.log_error("sarvam error on %s: %s (%s)", url.path, error, error.__cause__.__class__.__name__ if error.__cause__ else "-")
+            self.send_json(error.status, {"error": str(error)})
+        except ValueError:
+            self.send_json(400, {"error": "Invalid request"})
+        except Exception as error:  # never leak internals to the client
+            self.log_error("unhandled %s on %s: %s", error.__class__.__name__, url.path, error)
+            self.send_json(500, {"error": "Something went wrong"})
+
+    def do_GET(self):
+        self.dispatch("GET")
+
+    def do_POST(self):
+        self.dispatch("POST")
+
+
+def main() -> None:
+    load_env()
+    db.init()
+    host = os.getenv("HOST", "127.0.0.1")
+    port = int(os.getenv("PORT", "8000"))
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    print(f"PostMoreOnline running at http://127.0.0.1:{port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped")

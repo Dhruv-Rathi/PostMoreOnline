@@ -1,0 +1,78 @@
+"""Paths, environment loading and the fixed option lists shared by the app."""
+
+import os
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+STATIC_DIR = ROOT / "static"
+DATA_DIR = ROOT / "data"
+
+
+def load_env() -> None:
+    """Load KEY=VALUE pairs from <project>/.env without overriding real env vars."""
+    env_path = ROOT / ".env"
+    if not env_path.exists():
+        return
+    for line in env_path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, separator, value = line.partition("=")
+        if separator:
+            os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+
+
+def db_path() -> Path:
+    return Path(os.getenv("POSTMORE_DB", DATA_DIR / "postmore.db"))
+
+
+# Output languages. "hi-Latn" is Hinglish: Hindi written in Roman script.
+LANGUAGES = {
+    "en-IN": "English",
+    "hi-IN": "Hindi",
+    "hi-Latn": "Hinglish (Roman script)",
+    "bn-IN": "Bengali",
+    "gu-IN": "Gujarati",
+    "kn-IN": "Kannada",
+    "ml-IN": "Malayalam",
+    "mr-IN": "Marathi",
+    "od-IN": "Odia",
+    "pa-IN": "Punjabi",
+    "ta-IN": "Tamil",
+    "te-IN": "Telugu",
+}
+
+# Languages Bulbul can speak.
+SPEECH_LANGUAGES = {code for code in LANGUAGES if code != "hi-Latn"}
+
+PLATFORMS = {
+    "LinkedIn": "A LinkedIn post of 120-220 words. A one-line hook, short paragraphs, "
+    "one clear insight, a closing question or call to action, then at most 4 hashtags.",
+    "X": "A single X post of at most 270 characters, with one hook and at most 2 hashtags.",
+    "X thread": "An X thread of 5-7 numbered posts. Each post is at most 270 characters. "
+    "The first post is a strong hook; the last has a call to action.",
+    "Instagram": "An Instagram caption: a hook line, 2-3 short paragraphs, a call to action, "
+    "then 5-8 relevant hashtags.",
+    "Short video script": "A 30-45 second spoken script (90-120 words) for Reels/Shorts/YouTube Shorts. "
+    "Structure: HOOK (first 3 seconds), BODY, CTA. Add [on-screen text] cues in brackets.",
+}
+
+POST_TYPES = [
+    "Story",
+    "Tip / how-to",
+    "Insight",
+    "Hot take",
+    "Behind the scenes",
+    "Milestone",
+    "Trend reaction",
+]
+
+TONES = ["Engaging", "Professional", "Casual", "Bold"]
+
+VOICES = [
+    "Clear and practical",
+    "Curious and conversational",
+    "Bold and opinionated",
+    "Warm and thoughtful",
+    "Playful and witty",
+]

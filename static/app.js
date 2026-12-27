@@ -29,6 +29,20 @@ const state = {
   config: null, me: null, radar: null, insights: null, concepts: null,
   ctx: null, draft: null, coach: null, progress: null,
 };
+
+const SAMPLE_PROFILE = {
+  name: "Sam",
+  field: "software engineering",
+  interests: "AI agents, developer tools",
+  expertise: "Builds practical tools for developers",
+  audience: "developers and technical founders",
+  goal: "Become known for practical AI engineering",
+  background: "Built an internal AI assistant for recurring support questions.\nCreated a guide for evaluating RAG systems.",
+  voice: "Clear and practical",
+  language: "en-IN",
+};
+
+const SAMPLE_IDEA = "I built a small AI assistant for recurring support questions. The biggest lesson was to focus on the five most common questions before trying to automate everything.";
 const tzOffset = () => new Date().getTimezoneOffset();
 const langName = (code) => (state.config.languages[code] || code);
 
@@ -108,6 +122,65 @@ function updateHeader() {
 async function refreshMe() {
   state.me = await api(`/api/me?tz=${tzOffset()}`);
   updateHeader();
+}
+
+function fillProfile(form, profile) {
+  for (const [key, value] of Object.entries(profile)) {
+    if (form.elements[key]) form.elements[key].value = value;
+  }
+}
+
+async function saveProfile(body) {
+  const current = state.me.profile;
+  const radarChanged = body.field !== current.field || body.interests !== current.interests;
+  await api("/api/profile", { method: "POST", body });
+  if (radarChanged) {
+    state.radar = null;
+    state.insights = null;
+    state.concepts = null;
+  }
+  state.draft = null;
+  state.coach = null;
+  createBuilt = false;
+  await refreshMe();
+}
+
+async function runSampleDemo() {
+  state.radar = null;
+  let trend = null;
+  let radarFailed = false;
+  try {
+    const radar = await api("/api/radar");
+    state.radar = radar;
+    trend = radar.items[0] || null;
+  } catch {
+    radarFailed = true;
+  }
+  if (!trend) {
+    toast(radarFailed
+      ? "The live Radar couldn't load, so we're showing a manual sample post."
+      : "No fresh Radar trends yet, so we're showing a manual sample post.", true);
+    startCreate({ idea: SAMPLE_IDEA, ctx: null });
+  } else {
+    startCreate({
+      idea: SAMPLE_IDEA,
+      ctx: { source: "trend", ref: trend.id, label: trend.title },
+    });
+  }
+  await generateDraft();
+}
+
+async function trySampleProfile(form, button, status) {
+  status.textContent = "";
+  try {
+    await busy(button, "Loading sample…", async () => {
+      fillProfile(form, SAMPLE_PROFILE);
+      await saveProfile(SAMPLE_PROFILE);
+      await runSampleDemo();
+    });
+  } catch (err) {
+    status.textContent = err.message;
+  }
 }
 
 const VIEWS = {
@@ -357,8 +430,12 @@ async function toggleDictation() {
 
 async function onGenerate(event) {
   event.preventDefault();
+  await generateDraft();
+}
+
+async function generateDraft() {
   cr.error.textContent = "";
-  if (!cr.idea.value.trim()) { cr.error.textContent = "Add an idea first (or dictate one)."; return; }
+  if (!cr.idea.value.trim()) { cr.error.textContent = "Add an idea first (or dictate one)."; return false; }
   const ctx = state.ctx;
   try {
     const draft = await busy(cr.generate, "Writing…", () => api("/api/generate", {
@@ -373,8 +450,10 @@ async function onGenerate(event) {
     if (ctx && ctx.source !== "manual" && draft.source === "manual") toast("Trend bonus not applied: that trend is no longer in your feed.");
     paintDraft();
     cr.draftBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    return true;
   } catch (err) {
     cr.error.textContent = err.message;
+    return false;
   }
 }
 
@@ -689,6 +768,8 @@ function showReward(result) {
 function renderProfile() {
   const root = $("#view-profile");
   const p = state.me.profile;
+  const profileEmpty = ["name", "field", "interests", "expertise", "audience", "goal", "background"]
+    .every((key) => !String(p[key] || "").trim());
   const { voices, languages } = state.config;
   const field = (id, label, value, hint, extra = {}) => h("div", {},
     h("label", { for: id }, label), h("input", { id, name: id, value, maxLength: extra.max || 200, required: !!extra.required, placeholder: hint }));
@@ -717,18 +798,27 @@ function renderProfile() {
     if (!form.field.value.trim()) { error.textContent = "Your field is required."; form.field.focus(); return; }
     const body = Object.fromEntries(new FormData(form).entries());
     try {
-      const radarChanged = body.field !== p.field || body.interests !== p.interests;
-      await busy(save, "Saving…", () => api("/api/profile", { method: "POST", body }));
-      if (radarChanged) { state.radar = null; state.insights = null; state.concepts = null; }
-      await refreshMe();
-      createBuilt = false;
+      await busy(save, "Saving…", () => saveProfile(body));
       toast("Profile saved");
       go("radar");
     } catch (err) { error.textContent = err.message; }
   });
+  const sample = h("button", { class: "btn primary", type: "button" }, "Try a sample profile");
+  const sampleStatus = h("p", { class: "error", role: "alert" });
+  sample.addEventListener("click", () => trySampleProfile(form, sample, sampleStatus));
+  const firstRun = profileEmpty && h("div", { class: "card first-run" },
+    h("p", { class: "first-run-copy" }, "PostMoreOnline turns your field, interests and real experience into a fresh Radar and posts that sound like you."),
+    h("ol", { class: "first-run-steps" },
+      h("li", {}, "Fill your field"),
+      h("li", {}, "Check Radar"),
+      h("li", {}, "Write a post")),
+    h("div", { class: "btn-row" }, sample),
+    h("p", { class: "muted small-text" }, "No typing needed: load a realistic example, see the live Radar, and generate a draft."),
+    sampleStatus);
   root.replaceChildren(
     h("div", { class: "page-head" }, h("div", {}, h("h2", {}, "Your brand profile"),
       h("p", { class: "muted" }, "Everything the Radar and your posts are built around. Only the facts you put here are used; nothing gets invented."))),
+    firstRun,
     importCard(form),
     form);
 }

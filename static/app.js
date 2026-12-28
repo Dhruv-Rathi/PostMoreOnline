@@ -484,6 +484,47 @@ function paintDraft() {
   const audio = h("audio", { controls: true, hidden: true });
   const coachBox = h("div", { class: "coach", hidden: true });
   const logBox = h("div", { hidden: true });
+  const updatePrompt = h("textarea", {
+    id: "update-prompt", class: "update-prompt", maxLength: 800,
+    placeholder: "e.g. Make it shorter, add a stronger hook, or focus on the lesson.",
+    "aria-label": "Additional instruction for updating this post",
+  });
+  const updateStatus = h("p", { class: "muted small-text", "aria-live": "polite" });
+  const updatePost = h("button", { class: "btn primary", type: "button" }, "Update post");
+  updatePost.addEventListener("click", async () => {
+    updateStatus.className = "muted small-text";
+    updateStatus.textContent = "";
+    const prompt = updatePrompt.value.trim();
+    if (!prompt) {
+      updateStatus.className = "error small-text";
+      updateStatus.textContent = "Add an instruction for the update.";
+      updatePrompt.focus();
+      return;
+    }
+    try {
+      await busy(updatePost, "Updating…", async () => {
+        const data = await api("/api/improve", {
+          method: "POST",
+          body: { content: editor.value, platform: draft.platform, prompt, draft_id: draft.draft_id },
+        });
+        editor.value = data.content;
+        draft.content = data.content;
+        draft.quality = null;
+        state.coach = null;
+        coachBox.hidden = true;
+        updatePrompt.value = "";
+        updateCounter();
+      });
+      updateStatus.textContent = "Post updated with your instruction.";
+    } catch (err) {
+      updateStatus.className = "error small-text";
+      updateStatus.textContent = err.message;
+    }
+  });
+  const updateBox = h("div", { class: "update-box" },
+    h("h3", {}, "Update this post"),
+    h("p", { class: "muted small-text" }, "Add an instruction for the edit. The post will keep its facts and voice."),
+    updatePrompt, updateStatus, updatePost);
 
   const copy = h("button", { class: "btn small", type: "button" }, "Copy");
   copy.addEventListener("click", async () => {
@@ -529,6 +570,7 @@ function paintDraft() {
       draft.fact_check === "flagged" && h("span", { class: "chip warn", title: "Sarvam Prism thinks this may include details you did not provide" }, "⚠ Check the facts")), counter),
     draft.fact_check === "flagged" && h("p", { class: "warn-box", role: "alert" }, "This draft may include personal details you didn't give us. Remove or correct anything that isn't true before you post it."),
     editor,
+    updateBox,
     h("div", { class: "btn-row" }, coach, copy, listen, targetSelect, translate, post),
     status, audio, coachBox, logBox,
     draft.platform === "Short video script" && h("p", { class: "hint-link" }, "Recorded your video? ", h("a", { href: "#dub" }, "Dub it into other languages →"))));

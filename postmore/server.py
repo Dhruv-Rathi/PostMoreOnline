@@ -273,8 +273,9 @@ def h_improve(req):
     text = req.text("content", 4000, required=True)
     platform = req.choice("platform", PLATFORMS, "LinkedIn")
     failing = [x for x in req.body.get("failing", []) if isinstance(x, str)][:6]
+    prompt = req.text("prompt", 800)
     draft_id = _draft_id(req)
-    revised = content.improve(text, platform, failing)
+    revised = content.improve(text, platform, failing, prompt)
     with db.db() as conn:
         if _owned_draft(conn, req.user["id"], draft_id):
             conn.execute("UPDATE drafts SET content = ?, quality = NULL WHERE id = ?", (revised, draft_id))

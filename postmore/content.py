@@ -160,13 +160,16 @@ def coach(content: str) -> dict:
     return {"quality": quality, "checks": checks}
 
 
-def improve(content: str, platform: str, failing: list[str]) -> str:
+def improve(content: str, platform: str, failing: list[str], prompt: str = "") -> str:
     fixes = "\n".join(f"- {CHECK_LABELS[k][1]}" for k in failing if k in CHECK_LABELS) or "- Tighten the writing and sharpen the hook."
+    instruction = f"Creator's additional instruction:\n{prompt.strip()}" if prompt.strip() else f"Improve these weaknesses:\n{fixes}"
+    if prompt.strip() and failing:
+        instruction += f"\n\nAlso address these quality weaknesses:\n{fixes}"
     system = (
         "You are an editor. Improve the post while keeping the creator's meaning, voice and facts. "
-        f"{HONESTY} Output only the revised post."
+        f"Follow the creator's additional instruction. {HONESTY} Output only the revised post."
     )
-    user = f"Platform format: {PLATFORMS[platform]}\n\nImprove these weaknesses:\n{fixes}\n\nPost:\n{content}"
+    user = f"Platform format: {PLATFORMS[platform]}\n\n{instruction}\n\nPost:\n{content}"
     return sarvam.chat(system, user, temperature=0.6)
 
 

@@ -267,6 +267,29 @@ class ServerFlows(unittest.TestCase):
         for method, path in (("POST", "/api/dub/create"), ("GET", "/api/dubs"), ("POST", "/api/import-document"), ("GET", "/api/import-status?job=x")):
             self.assertEqual(self.request(method, path, {} if method == "POST" else None)[0], 401, path)
 
+    def test_prompt_update_reaches_improve(self):
+        cookie = self.login("prompt_update")
+        saved_chat = sarvam.chat
+        seen = {}
+
+        def fake_chat(system, user, temperature):
+            seen.update(system=system, user=user, temperature=temperature)
+            return "Updated post"
+
+        sarvam.chat = fake_chat
+        try:
+            status, out, _ = self.request("POST", "/api/improve", {
+                "content": "Original post",
+                "platform": "LinkedIn",
+                "prompt": "Make it shorter",
+            }, cookie=cookie)
+        finally:
+            sarvam.chat = saved_chat
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out["content"], "Updated post")
+        self.assertIn("Creator's additional instruction", seen["user"])
+        self.assertIn("Make it shorter", seen["user"])
+
     def test_resume_import_round_trip_and_ownership(self):
         alice, mallory = self.login("alice_doc"), self.login("mallory_doc")
         status, out, _ = self.request("POST", "/api/import-document?name=cv.pdf", cookie=alice, ctype="application/pdf", raw=b"%PDF-1.4 fake")

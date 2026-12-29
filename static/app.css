@@ -125,10 +125,10 @@ textarea { min-height: 130px; resize: vertical; }
 .mark.pass { color: var(--good); } .mark.fail { color: var(--bad); }
 .log-panel { margin-top: 1rem; background: var(--good-soft); border-radius: 12px; padding: 1rem; }
 .log-panel label { margin-top: .5rem; }
-.recent-drafts { list-style: none; padding: 0; margin: 0; display: grid; gap: .5rem; }
-.recent-drafts button { width: 100%; text-align: left; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: .6rem .8rem; cursor: pointer; }
+.recent-drafts { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem; min-width: 0; }
+.recent-drafts button { display: block; width: 100%; min-width: 0; max-width: 100%; overflow: hidden; text-align: left; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: .6rem .8rem; cursor: pointer; }
 .recent-drafts button:hover { border-color: var(--ink); }
-.recent-drafts .snippet { display: block; color: var(--muted); font-size: .86rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent-drafts .snippet { display: block; width: 100%; min-width: 0; max-width: 100%; color: var(--muted); font-size: .86rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 audio { width: 100%; margin-top: .8rem; }
 
 /* trend starter */
